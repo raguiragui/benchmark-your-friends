@@ -1,0 +1,1306 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Rect, Sense};
+
+use crate::analysis::{self, IncrementalAnalyzer, Rep, run_analysis, Opts, Frame};
+use crate::io::{self, cfg_str, load_config, save_config, session_dirs};
+use crate::overlay::{self, OverlayState};
+use crate::parse::{self, Event, load_own_events, now_epoch};
+use crate::recorder::Recorder;
+use crate::steamvr;
+use crate::{Cli, Cmd};
+
+pub struct App {
+    cfg: HashMap<String, serde_json::Value>,
+    cfg_path: Option<PathBuf>,
+    rec: Option<Arc<Mutex<Recorder>>>,
+    overlay_state: Arc<Mutex<OverlayState>>,
+    analysis_tx: Sender<()>,
+    analysis_rx: Receiver<AnalysisUpdate>,
+    analysis_pending: bool,
+    pooled_rep: Option<Rep>,
+    pool_len: usize,
+    cache_path: PathBuf,
+    feed: VecDeque<(String, String, String, String, String)>,
+    feed_filter: HashMap<String, bool>,
+    sel_rep: Option<Rep>,
+    sel_frames: Vec<Frame>,
+    sel_events: Vec<Event>,
+    graph_sel: usize,
+    result_sort: Option<usize>,
+    result_desc: bool,
+    result_cols: Vec<bool>,
+    tab: usize,
+    last_tick_ms: f64,
+    last_inc_ms: Option<f64>,
+    last_full_ms: Option<f64>,
+    last_inc_time: Option<String>,
+    last_full_time: Option<String>,
+    debug_log: Vec<String>,
+    status_msg: String,
+    details_query: String,
+    result_sel: usize,
+    detail_selected: Option<usize>,
+    log_text: String,
+    probe_text: String,
+    custom_topx: usize,
+    custom_prop: usize,
+    custom_kind: usize,
+}
+
+/// One completed background incremental-analysis pass.
+struct AnalysisUpdate {
+    rep: Option<Rep>,
+    newest: Option<(Vec<Frame>, Vec<Event>)>,
+    elapsed_ms: f64,
+    pool_len: usize,
+    n_sessions: usize,
+}
+
+/// Background analysis worker: owns the IncrementalAnalyzer so loading
+/// session CSVs, bench_pairs and aggregation never block the UI thread.
+fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayState>>,
+                   rx: Receiver<()>, tx: Sender<AnalysisUpdate>) {
+    let mut analyzer = IncrementalAnalyzer::new(vec!["frame".into(), "gpu".into(), "cpu".into()]);
+    if analyzer.load(&cache) {
+        if let Some(rep) = analyzer.rep.clone() {
+            let _ = tx.send(AnalysisUpdate { rep: Some(rep), newest: None, elapsed_ms: 0.0,
+                pool_len: analyzer.pool.len(), n_sessions: 0 });
+        }
+    }
+    while rx.recv().is_ok() {
+        let dirs = session_dirs(&base);
+        if dirs.is_empty() { continue; }
+        let t0 = Instant::now();
+        let mut loaded = Vec::new();
+        let mut newest: Option<(Vec<Frame>, Vec<Event>)> = None;
+        // Feed oldest first: feeding newest first poisons per-user
+        // watermarks with recent epochs, so older sessions' events
+        // look already-seen and never get analyzed.
+        for d in dirs.iter().rev() {
+            let frames = crate::analysis::load_session_frames(d);
+            let events = load_own_events(d);
+            if frames.is_empty() { continue; }
+            if d == &dirs[0] { newest = Some((frames.clone(), events.clone())); }
+            loaded.push((frames, events, Some(d.clone())));
+        }
+        if loaded.is_empty() { continue; }
+        let mut rep = None;
+        for (frames, events, sess) in &loaded {
+            rep = analyzer.feed(frames, events, sess.as_deref()).map(|r| r.clone());
+        }
+        if analyzer.needs_full {
+            if let Some(r) = analyzer.full_rebuild_all(&loaded) { rep = Some(r.clone()); }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(r) = &rep {
+            overlay.lock().unwrap().last_rep = Some(r.clone());
+            analyzer.save(&cache);
+        }
+        let _ = tx.send(AnalysisUpdate { rep, newest, elapsed_ms,
+            pool_len: analyzer.pool.len(), n_sessions: loaded.len() });
+    }
+}
+
+const GRAPH_KINDS: [&str; 4] = [
+    "Top 10 worst (largest Δ, any metric)",
+    "Top 10 worst GPU (Δgpu + error bars)",
+    "Top 10 worst CPU (Δcpu + error bars)",
+    "GPU vs CPU split (top 10)",
+];
+
+const CUSTOM_PROPS: [(&str, &str); 6] = [
+    ("Δframe", "frame"), ("Δgpu", "gpu"), ("Δcpu", "cpu"),
+    ("confidence", "confidence"), ("pairs", "pairs"), ("sign agreement", "agree"),
+];
+const CUSTOM_KINDS: [&str; 4] = [
+    "Bars (+ error bars)", "GPU vs CPU split",
+    "Scatter (property vs Δgpu)", "Bars from zero (confidence/pairs)",
+];
+
+fn prop_value(r: &crate::analysis::Row, prop: &str) -> f64 {
+    match prop {
+        "confidence" => r.confidence as f64,
+        "pairs" => r.n_pairs as f64,
+        "agree" => r.sign_agreement,
+        _ => r.delta(prop),
+    }
+}
+fn prop_err(r: &crate::analysis::Row, prop: &str) -> f64 {
+    if ["frame", "gpu", "cpu"].contains(&prop) {
+        r.err.get(prop).copied().unwrap_or(0.0)
+    } else { 0.0 }
+}
+
+/// egui's bundled font lacks Δ/▲/⚙ etc. on some systems; add a
+/// system font as a fallback (once) so Unicode renders everywhere.
+fn load_unicode_font(ctx: &egui::Context) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut defs = egui::FontDefinitions::default();
+            defs.font_data.insert("unicode_fallback".into(), egui::FontData::from_owned(bytes));
+            defs.families.entry(egui::FontFamily::Proportional).or_default().push("unicode_fallback".into());
+            defs.families.entry(egui::FontFamily::Monospace).or_default().push("unicode_fallback".into());
+            ctx.set_fonts(defs);
+            return;
+        }
+    }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    // Applied once per frame is cheap enough; keeps the look consistent.
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(20, 24, 30);
+    visuals.window_fill = Color32::from_rgb(24, 29, 37);
+    visuals.extreme_bg_color = Color32::from_rgb(14, 17, 22);
+    visuals.faint_bg_color = Color32::from_rgb(30, 36, 46);
+    visuals.hyperlink_color = Color32::from_rgb(96, 200, 255);
+    visuals.selection.bg_fill = Color32::from_rgb(70, 130, 220);
+    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::from_rgb(120, 180, 255));
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 29, 37);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 41, 53);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(28, 34, 44);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(56, 110, 190);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 54, 70);
+    visuals.widgets.open.bg_fill = Color32::from_rgb(34, 41, 53);
+    visuals.window_rounding = egui::Rounding::same(8.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(6.0);
+    load_unicode_font(ctx);
+    ctx.style_mut(|st| {
+        st.visuals = visuals;
+        st.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        st.spacing.button_padding = egui::vec2(12.0, 7.0);
+        st.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+        st.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
+        st.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(14.0));
+        st.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+    });
+}
+
+pub const ACCENT: Color32 = Color32::from_rgb(96, 200, 255);
+pub const GOOD: Color32 = Color32::from_rgb(80, 200, 130);
+pub const BAD: Color32 = Color32::from_rgb(240, 100, 100);
+pub const WARN: Color32 = Color32::from_rgb(240, 170, 60);
+
+fn tier_color(tier: &str) -> Color32 {
+    match tier {
+        "HIGH" => GOOD, "MEDIUM" => WARN, "LOW" => Color32::from_rgb(220, 80, 40),
+        "VERY LOW" => Color32::from_gray(158), _ => Color32::GRAY,
+    }
+}
+
+fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, sub: &str) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(140.0);
+        ui.label(egui::RichText::new(title).small().color(Color32::from_gray(160)));
+        ui.label(egui::RichText::new(value.to_string()).heading().color(Color32::BLACK));
+        if !sub.is_empty() { ui.label(egui::RichText::new(sub).small().color(Color32::from_gray(140))); }
+    });
+}
+
+const RESULT_COL_HEADERS: [&str; 11] = ["#", "avatar", "Δframe", "Δgpu", "Δcpu", "confidence", "pairs", "samples", "DQ", "agree", "conf"];
+const RESULT_COL_EXPORT: [&str; 11] = ["rank", "user - avatar", "dframe", "dgpu", "dcpu", "confidence", "pairs", "samples", "dq/considered", "agree", "conf"];
+
+fn tier_rank(t: &str) -> u8 { match t { "HIGH" => 3, "MEDIUM" => 2, "LOW" => 1, _ => 0 } }
+
+fn delta_text(v: f64) -> String { format!("{v:+.2} ms") }
+
+/// 3 significant figures: 2.50, 12.3, 0.980, 25.0 (not 4 decimals).
+fn sig3(v: f64) -> String {
+    if v == 0.0 { return "+0.00".into(); }
+    let exp = v.abs().log10().floor() as i32;
+    let decimals = (2 - exp).clamp(0, 6) as usize;
+    format!("{v:+width$.decimals$}", width = decimals + 3, decimals = decimals)
+}
+
+/// "User - Avatar" tag (both names, when they differ).
+fn row_label(r: &crate::analysis::Row) -> String {
+    if !r.worn_by.is_empty() && r.worn_by != r.avatar {
+        format!("{} - {}", r.worn_by, r.avatar)
+    } else { r.avatar.clone() }
+}
+
+/// Two-line graph label ("User\nAvatar") so long names never clip.
+fn two_line_label(r: &crate::analysis::Row) -> String {
+    if !r.worn_by.is_empty() && r.worn_by != r.avatar {
+        format!("{}\n{}", r.worn_by, r.avatar)
+    } else { r.avatar.clone() }
+}
+
+impl App {
+    fn new(cfg: HashMap<String, serde_json::Value>, cfg_path: Option<PathBuf>) -> Self {
+        let overlay_state = Arc::new(Mutex::new(OverlayState::new()));
+        let cache_path = steamvr::app_dir().join("analysis_cache.json");
+        let sessions_base = cfg_str(&cfg, "out_dir").map(PathBuf::from)
+            .unwrap_or_else(crate::io::default_sessions_dir);
+        let (analysis_tx, analysis_rx) = mpsc::channel::<()>();
+        let (upd_tx, upd_rx) = mpsc::channel::<AnalysisUpdate>();
+        {
+            let overlay = overlay_state.clone();
+            let base = sessions_base.clone();
+            let cache = cache_path.clone();
+            thread::spawn(move || analysis_worker(base, cache, overlay, analysis_rx, upd_tx));
+        }
+        let mut app = App {
+            cfg, cfg_path,
+            rec: None,
+            overlay_state: overlay_state.clone(),
+            analysis_tx, analysis_rx: upd_rx, analysis_pending: false,
+            pooled_rep: None, pool_len: 0,
+            cache_path,
+            feed: VecDeque::new(),
+            feed_filter: [
+                ("show/hide".into(), true),
+                ("joined/left".into(), false),
+                ("context".into(), false),
+                ("meta/notes".into(), false),
+            ].into_iter().collect(),
+            sel_rep: None, sel_frames: vec![], sel_events: vec![],
+            graph_sel: 0, result_sort: None, result_desc: true, result_cols: vec![true; 11], tab: 0,
+            last_tick_ms: 0.0, last_inc_ms: None, last_full_ms: None,
+            last_inc_time: None, last_full_time: None,
+            debug_log: vec![], status_msg: "ready".into(), details_query: String::new(),
+            result_sel: 0, detail_selected: None, log_text: String::new(), probe_text: String::new(),
+            custom_topx: 10, custom_prop: 1, custom_kind: 0,
+        };
+        // in-headset overlay: opt-in setting, off by default
+        if app.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let port = app.cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(8117) as u16;
+            let _ = overlay::start_overlay_server(overlay_state.clone(), port);
+        }
+        app
+    }
+
+    fn sessions_base(&self) -> PathBuf {
+        cfg_str(&self.cfg, "out_dir").map(PathBuf::from)
+            .unwrap_or_else(crate::io::default_sessions_dir)
+    }
+
+    fn on_start(&mut self) {
+        if self.rec.is_some() { return; }
+        let out_dir = self.sessions_base().join(crate::recorder::chrono_like_ts_public());
+        let log_dir = cfg_str(&self.cfg, "log_dir").map(PathBuf::from);
+        let mut rec = Recorder::new(out_dir, log_dir, 0.03, !self.cfg.get("openvr").and_then(|v| v.as_bool()).unwrap_or(true), None);
+        if rec.start().is_err() {
+            self.status_msg = "could not start recording".into();
+            return;
+        }
+        let arc = Arc::new(Mutex::new(rec));
+        self.overlay_state.lock().unwrap().cur_rec = Some(arc.clone());
+        self.rec = Some(arc);
+        self.status_msg = "● RECORDING".into();
+    }
+
+    fn on_stop(&mut self) {
+        if let Some(rec) = self.rec.take() {
+            if let Ok(mut g) = rec.lock() { g.stop(); }
+            self.overlay_state.lock().unwrap().cur_rec = None;
+            self.status_msg = "■ stopped".into();
+        }
+    }
+
+    fn refresh_results(&mut self) {
+        // pooled across all sessions (initial full analysis)
+        let dirs = session_dirs(&self.sessions_base());
+        let mut frames_all = Vec::new();
+        let mut events_all = Vec::new();
+        for d in &dirs {
+            if let Ok(f) = std::fs::read_to_string(d.join("frames.csv")) {
+                let _ = f;
+            }
+            frames_all.extend(crate::analysis::load_session_frames(d));
+            events_all.extend(load_own_events(d));
+        }
+        if frames_all.is_empty() { return; }
+        let t0 = Instant::now();
+        let rep = run_analysis(frames_all.clone(), events_all.clone(), &Opts::default());
+        self.last_full_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        self.last_full_time = Some(parse::iso_utc(now_epoch()));
+        self.sel_rep = Some(rep.clone());
+        self.overlay_state.lock().unwrap().last_rep = Some(rep);
+        self.sel_frames = frames_all;
+        self.sel_events = events_all;
+    }
+
+    /// Queue a background analysis pass (non-blocking; skipped if one
+    /// is already running so the UI never waits on CSV loading).
+    fn schedule_analysis(&mut self) {
+        if !self.analysis_pending {
+            self.analysis_pending = true;
+            let _ = self.analysis_tx.send(());
+        }
+    }
+
+    fn apply_analysis_update(&mut self, upd: AnalysisUpdate) {
+        self.analysis_pending = false;
+        self.pool_len = upd.pool_len;
+        self.last_inc_ms = Some(upd.elapsed_ms);
+        self.last_inc_time = Some(parse::iso_utc(now_epoch()));
+        self.debug_log.push(format!("incremental: {} sessions -> {:.0} ms, pool={} pairs (async)",
+            upd.n_sessions, upd.elapsed_ms, upd.pool_len));
+        if self.debug_log.len() > 30 { self.debug_log.remove(0); }
+        if let Some(rep) = upd.rep {
+            self.pooled_rep = Some(rep.clone());
+            // Pooled live view only: a single-session selection is a
+            // snapshot until Refresh, so graphs stay in sync with it.
+            if self.result_sel == 0 { self.sel_rep = Some(rep); }
+        }
+        if self.result_sel == 0 {
+            if let Some((frames, events)) = upd.newest {
+                self.sel_frames = frames;
+                self.sel_events = events;
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        apply_theme(ctx);
+        // auto-start recording on launch (once)
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.on_start();
+            self.log_text = "Recording. Toggle avatars on and off in vrchat to collect data. Please wait at least 5 seconds between toggle, and repeat at least 5 times per avatar. Try not to move around or close your menu during those 5 seconds.".into();
+        }
+        // live tick (~4 Hz): poll OpenVR + log tail, drain events into feed
+        static LAST_LIVE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let do_live = {
+            let mut last = LAST_LIVE.lock().unwrap();
+            if last.is_none() || last.unwrap().elapsed() > Duration::from_millis(250) {
+                *last = Some(Instant::now()); true
+            } else { false }
+        };
+        if do_live {
+            if let Some(rec) = &self.rec {
+                let mut pending = Vec::new();
+                let mut close_on_steamvr_exit = false;
+                if let Ok(mut g) = rec.lock() {
+                    if g.running { g.tick(); }
+                    pending = std::mem::take(&mut g.pending_events);
+                    close_on_steamvr_exit = g.steamvr_exited;
+                }
+                if close_on_steamvr_exit {
+                    self.on_stop();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                for ev in pending { self.push_feed(&ev); }
+            }
+        }
+        // drain finished background analysis passes, then queue the next pass
+        while let Ok(upd) = self.analysis_rx.try_recv() {
+            self.apply_analysis_update(upd);
+        }
+        static LAST_TICK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST_TICK.lock().unwrap();
+        if last.is_none() || last.unwrap().elapsed() > Duration::from_secs(5) {
+            *last = Some(Instant::now());
+            self.schedule_analysis();
+        }
+        drop(last);
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        // ---- sidebar navigation ----
+        egui::SidePanel::left("nav").resizable(false).default_width(190.0).show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Benchmark Your Friends").heading());
+            ui.label(egui::RichText::new("avatar show/hide x SteamVR frametimes").small().color(Color32::from_gray(150)));
+            ui.add_space(10.0);
+            ui.separator();
+            for (i, (icon, name)) in [("●", "Record"), ("▲", "Results"), ("◈", "Graphs"), ("✎", "Custom Graph"), ("≡", "Details"), ("⚙", "Debug"), ("★", "Settings")].iter().enumerate() {
+                if ui.selectable_label(self.tab == i, format!("{icon}  {name}")).clicked() { self.tab = i; }
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            let st = self.rec_status();
+            if st.as_ref().map_or(false, |x| x.running) { ui.label(egui::RichText::new("● RECORDING").color(GOOD)); }
+            else if st.is_some() { ui.label(egui::RichText::new("■ stopped").color(WARN)); }
+            else { ui.label(egui::RichText::new("idle").color(Color32::GRAY)); }
+            if let Some(st) = st {
+                ui.label(egui::RichText::new(format!("{} frames · {} events", st.frames, st.events)).small().monospace());
+            }
+            if self.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ui.label(egui::RichText::new(format!("overlay 127.0.0.1:{}", self.cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(8117))).small().monospace());
+            }
+        });
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let recording = self.rec_status().map_or(false, |st| st.running);
+                if ui.button(if recording { "■ Stop" } else { "▶ Start" }).clicked() {
+                    if recording { self.on_stop(); } else { self.on_start(); }
+                }
+                if let Some(st) = self.rec_status() {
+                    ui.label(egui::RichText::new(format!("{}  {:02}:{:02}", if st.running { "● RECORDING" } else { "■ stopped" }, (st.elapsed / 60.0) as i64, (st.elapsed % 60.0) as i64)).color(if st.running { GOOD } else { WARN }));
+                    ui.label(egui::RichText::new(format!("{} frames · {} events", st.frames, st.events)).monospace());
+                } else {
+                    ui.label("idle");
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            match self.tab {
+                0 => self.ui_record(ui),
+                1 => self.ui_results(ui),
+                2 => self.ui_graphs(ui),
+                3 => self.ui_custom(ui),
+                4 => self.ui_details(ui),
+                5 => self.ui_debug(ui),
+                _ => self.ui_settings(ui),
+            }
+        });
+    }
+}
+
+impl App {
+    fn rec_status(&self) -> Option<crate::recorder::Status> {
+        self.rec.as_ref().and_then(|r| r.lock().ok().map(|mut g| g.status()))
+    }
+
+    fn push_feed(&mut self, ev: &Event) {
+        let t = ev.ts.as_deref().map(|s| if s.len() >= 19 { s[11..19].to_string() } else { s.to_string() }).unwrap_or_else(|| "?".into());
+        let who = ev.name.clone().unwrap_or_default();
+        let mut det: Vec<String> = Vec::new();
+        match ev.kind.as_str() {
+            "moderation" => det.push(ev.state.clone().unwrap_or_else(|| "?".into()).to_uppercase()),
+            "switch" => det.push(format!("-> {}", ev.avatar.clone().unwrap_or_default())),
+            "world" | "camera" => det.push(ev.detail.clone().unwrap_or_default()),
+            "asset_download" | "asset_unpack" => det.push(ev.detail.clone().unwrap_or_default()),
+            _ => {}
+        }
+        // ids stay internal; the display name is already in `who`
+        let cat = match ev.kind.as_str() {
+            "moderation" => "show/hide",
+            "joined" | "left" => "joined/left",
+            "world" | "camera" | "scene" => "context",
+            _ => "meta/notes",
+        };
+        self.feed.push_back((t, ev.kind.clone(), who, det.join("  "), cat.into()));
+        while self.feed.len() > 1000 { self.feed.pop_front(); }
+        self.overlay_state.lock().unwrap().add_event(ev.clone());
+    }
+
+    fn session_choices(&self) -> Vec<String> {
+        let mut v = vec!["All sessions (pooled)".to_string()];
+        for d in session_dirs(&self.sessions_base()) { v.push(d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()); }
+        v
+    }
+
+    fn refresh_selected(&mut self) {
+        let dirs = session_dirs(&self.sessions_base());
+        if self.result_sel == 0 {
+            // pooled: last background incremental rep, else full analysis
+            if self.pooled_rep.is_some() {
+                if let Some(r) = self.pooled_rep.clone() { self.sel_rep = Some(r); }
+            } else {
+                self.refresh_results();
+            }
+            if let Some(first) = dirs.first() {
+                self.sel_frames = crate::analysis::load_session_frames(first);
+                self.sel_events = load_own_events(first);
+            }
+        } else if let Some(d) = dirs.get(self.result_sel.wrapping_sub(1)) {
+            let frames = crate::analysis::load_session_frames(d);
+            let events = load_own_events(d);
+            if !frames.is_empty() {
+                let rep = run_analysis(frames.clone(), events.clone(), &Opts::default());
+                self.sel_frames = frames; self.sel_events = events;
+                self.sel_rep = Some(rep);
+            }
+        }
+    }
+
+    fn export_csv(&mut self, name: &str, header: &[&str], rows: Vec<Vec<String>>) {
+        let path = self.sessions_base().join(name);
+        let mut out = header.join(",");
+        for r in &rows { out.push('\n'); out.push_str(&r.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect::<Vec<_>>().join(",")); }
+        match std::fs::write(&path, out) {
+            Ok(_) => self.status_msg = format!("wrote {}", path.display()),
+            Err(e) => self.status_msg = format!("export failed: {e}"),
+        }
+    }
+
+    fn open_sessions_folder(&self) {
+        let base = self.sessions_base();
+        let _ = std::fs::create_dir_all(&base);
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("explorer").arg(&base).spawn();
+        #[cfg(not(target_os = "windows"))]
+        let _ = std::process::Command::new("xdg-open").arg(&base).spawn();
+    }
+}
+
+impl App {
+    fn ui_record(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Live capture");
+        ui.label(egui::RichText::new("Recording starts automatically on launch. Close the window to stop.").color(Color32::from_gray(160)));
+        ui.add_space(6.0);
+        // stat cards: wrap to the window width instead of a fixed row
+        let st = self.rec_status();
+        ui.horizontal_wrapped(|ui| {
+            stat_card(ui, "FRAMES", &st.as_ref().map_or("0".into(), |x| x.frames.to_string()), st.as_ref().and_then(|x| x.rate.map(|r| format!("{r:.1} f/s"))).unwrap_or_default().as_str());
+            stat_card(ui, "EVENTS", &st.as_ref().map_or("0".into(), |x| x.events.to_string()), "");
+            stat_card(ui, "MED GPU", &st.as_ref().and_then(|x| x.med_gpu).map_or("—".into(), |v| format!("{v:.1} ms")), "");
+            stat_card(ui, "OPENVR", st.as_ref().and_then(|x| x.openvr.clone()).unwrap_or_else(|| "connecting…".into()).as_str(), st.as_ref().and_then(|x| x.stride).map(|v| format!("stride {v}")).unwrap_or_default().as_str());
+        });
+        ui.add_space(6.0);
+        if let Some(st) = &st {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new(format!("state: {}   scene: {} ({})", if st.running { "● RECORDING" } else { "stopped" }, if st.scene_app.is_empty() { "?" } else { &st.scene_app }, if st.scene_pid == 0 { "—".to_string() } else { st.scene_pid.to_string() })).monospace());
+                ui.label(egui::RichText::new(format!("openvr: {} · connects {} · errors {}", st.openvr.clone().unwrap_or_else(|| "connecting…".into()), st.connects, st.errors)).monospace());
+                if let Some(f) = &st.log_file { ui.label(egui::RichText::new(format!("log: {}", PathBuf::from(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).monospace()); }
+            });
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("events feed:");
+            for (name, val) in self.feed_filter.iter_mut() { ui.checkbox(val, name.clone()); }
+        });
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let feed_h = (ui.available_height() - 200.0).clamp(120.0, 4000.0);
+        egui::ScrollArea::vertical().max_height(feed_h).show(ui, |ui| {
+                let mut shown = 0;
+                for (t, kind, who, detail, cat) in self.feed.iter().rev() {
+                    if !self.feed_filter.get(cat.as_str()).copied().unwrap_or(false) { continue; }
+                    let col = match kind.as_str() { "moderation" => if detail.to_uppercase().starts_with("SHOW") { GOOD } else { BAD }, "joined" | "left" => ACCENT, _ => Color32::from_gray(170) };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(t.clone()).monospace().color(Color32::from_gray(150)));
+                        ui.label(egui::RichText::new(format!("[{kind}]")).color(col));
+                        ui.label(who.clone());
+                        ui.label(egui::RichText::new(detail.clone()).color(Color32::from_gray(170)));
+                    });
+                    shown += 1; if shown > 200 { break; }
+                }
+                if shown == 0 { ui.label(egui::RichText::new("no events yet — toggle an avatar in VRChat").color(Color32::from_gray(140))); }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+        let mut openvr = self.cfg.get("openvr").and_then(|v| v.as_bool()).unwrap_or(true);
+            if ui.checkbox(&mut openvr, "OpenVR frametimes").changed() {
+                self.cfg.insert("openvr".into(), serde_json::json!(openvr));
+                crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+            }
+            if ui.button("Analyze last session").clicked() { self.refresh_results(); }
+            if ui.button("Probe SteamVR").clicked() {
+                match crate::openvr::OpenVrClient::new().1 {
+                    Ok(()) => self.probe_text = "SteamVR connected".into(),
+                    Err(e) => self.probe_text = format!("probe: {e}"),
+                }
+            }
+            if ui.button("Open sessions folder").clicked() { self.open_sessions_folder(); }
+        });
+        });
+        if !self.probe_text.is_empty() { ui.label(egui::RichText::new(self.probe_text.clone()).monospace()); }
+        if !self.log_text.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| { ui.monospace(&self.log_text); });
+        }
+    }
+
+
+    /// Sorted rows for the Results table (default: worst-delta ranking,
+    /// all rows, not just top 10). Sorting state is in result_sort.
+    fn results_rows(&self, rep: &Rep) -> Vec<crate::analysis::Row> {
+        let mut rows = rep.rows.clone();
+        if let Some(col) = self.result_sort {
+            let desc = self.result_desc;
+            rows.sort_by(|a, b| {
+                let ord = match col {
+                    1 => a.avatar.to_lowercase().cmp(&b.avatar.to_lowercase())
+                        .then_with(|| a.worn_by.to_lowercase().cmp(&b.worn_by.to_lowercase())),
+                    2 => a.delta("frame").partial_cmp(&b.delta("frame")).unwrap(),
+                    3 => a.delta("gpu").partial_cmp(&b.delta("gpu")).unwrap(),
+                    4 => a.delta("cpu").partial_cmp(&b.delta("cpu")).unwrap(),
+                    5 => tier_rank(&a.tier).cmp(&tier_rank(&b.tier)),
+                    6 => a.n_pairs.cmp(&b.n_pairs),
+                    7 => a.n_samples.cmp(&b.n_samples),
+                    8 => a.n_dq.cmp(&b.n_dq).then_with(|| a.n_considered.cmp(&b.n_considered)),
+                    9 => a.sign_agreement.partial_cmp(&b.sign_agreement).unwrap(),
+                    10 => a.confidence.cmp(&b.confidence),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if desc { ord.reverse() } else { ord }
+            });
+        } else {
+            rows.sort_by(|a, b| {
+                let worst = |r: &crate::analysis::Row| ["frame", "gpu", "cpu"].iter()
+                    .map(|m| r.delta(m).abs()).fold(0.0f64, f64::max);
+                worst(b).partial_cmp(&worst(a)).unwrap()
+                    .then_with(|| b.delta("gpu").abs().partial_cmp(&a.delta("gpu").abs()).unwrap())
+                    .then_with(|| a.avatar.cmp(&b.avatar))
+            });
+        }
+        rows
+    }
+
+    fn ui_results(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Results");
+        ui.horizontal(|ui| {
+            let choices = self.session_choices();
+            if choices.len() > (self.result_sel + 0).min(usize::MAX) {
+                egui::ComboBox::from_label("data").selected_text(choices.get(self.result_sel).cloned().unwrap_or_default())
+                    .show_ui(ui, |ui| {
+                        for (i, c) in choices.iter().enumerate() {
+                            if ui.selectable_value(&mut self.result_sel, i, c.clone()).clicked() { self.refresh_selected(); }
+                        }
+                    });
+            }
+            if ui.button("Refresh analysis").clicked() { self.refresh_selected(); }
+            if ui.button("Export to CSV").clicked() { self.export_results_current(); }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Columns:");
+            for (i, h) in RESULT_COL_HEADERS.iter().enumerate() {
+                ui.checkbox(&mut self.result_cols[i], *h);
+            }
+        });
+        let Some(rep) = self.sel_rep.as_ref() else {
+            ui.label(egui::RichText::new("no data yet — record a session first").color(Color32::from_gray(160)));
+            return;
+        };
+        let n_pairs: usize = rep.rows.iter().map(|r| r.n_pairs).sum();
+        let summary = format!("{} avatars · {} pairs · HIGH {} · MEDIUM {} · LOW {} · VERY LOW {}",
+            rep.rows.len(), n_pairs,
+            rep.rows.iter().filter(|r| r.tier == "HIGH").count(),
+            rep.rows.iter().filter(|r| r.tier == "MEDIUM").count(),
+            rep.rows.iter().filter(|r| r.tier == "LOW").count(),
+            rep.rows.iter().filter(|r| r.tier == "VERY LOW").count());
+        ui.label(egui::RichText::new(summary).monospace().color(Color32::from_gray(160)));
+        ui.add_space(4.0);
+        let rows = self.results_rows(rep);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+          egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.set_min_width(1100.0);
+            egui::Grid::new("results").striped(true).show(ui, |ui| {
+                for (ci, h) in RESULT_COL_HEADERS.iter().enumerate() {
+                    if !self.result_cols[ci] { continue; }
+                    let arrow = if self.result_sort == Some(ci) { if self.result_desc { " ▼" } else { " ▲" } } else { "" };
+                    if ui.button(egui::RichText::new(format!("{h}{arrow}"))).clicked() {
+                        if self.result_sort == Some(ci) { self.result_desc = !self.result_desc; }
+                        else {
+                            self.result_sort = Some(ci);
+                            // text column: ascending first; numbers: descending first
+                            self.result_desc = ci != 1;
+                        }
+                    }
+                }
+                ui.end_row();
+                for (i, r) in rows.iter().enumerate() {
+                    for (ci, _) in RESULT_COL_HEADERS.iter().enumerate() {
+                        if !self.result_cols[ci] { continue; }
+                        match ci {
+                            0 => { ui.label(format!("{}", i + 1)); }
+                            1 => { ui.label(row_label(r)); }
+                            2 => { ui.label(egui::RichText::new(delta_text(r.delta("frame"))).color(if r.delta("frame") >= 0.0 { BAD } else { GOOD })); }
+                            3 => { ui.label(egui::RichText::new(delta_text(r.delta("gpu"))).color(if r.delta("gpu") >= 0.0 { BAD } else { GOOD })); }
+                            4 => { ui.label(egui::RichText::new(delta_text(r.delta("cpu"))).color(if r.delta("cpu") >= 0.0 { BAD } else { GOOD })); }
+                            5 => { ui.label(egui::RichText::new(&r.tier).strong().color(tier_color(&r.tier))); }
+                            6 => { ui.label(r.n_pairs.to_string()); }
+                            7 => { ui.label(r.n_samples.to_string()); }
+                            8 => { ui.label(format!("{}/{}", r.n_dq, r.n_considered)); }
+                            9 => { ui.label(format!("{:.2}", r.sign_agreement)); }
+                            10 => { ui.horizontal(|ui| { ui.add(egui::ProgressBar::new(r.confidence as f32 / 100.0).desired_width(60.0)); ui.label(r.confidence.to_string()); }); }
+                            _ => {}
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+          });
+        });
+        ui.label(egui::RichText::new("Confidence = f(pairs, sign agreement, both toggle directions, tier, drift). Δ = shown − hidden (ms). Click a column header to sort.").small().color(Color32::from_gray(140)));
+    }
+
+    fn export_results_current(&mut self) {
+        let Some(rep) = self.sel_rep.clone() else { self.status_msg = "nothing to export".into(); return };
+        let rows = self.results_rows(&rep);
+        let mut header: Vec<&str> = Vec::new();
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for (ci, _) in RESULT_COL_HEADERS.iter().enumerate() {
+            if self.result_cols[ci] { header.push(RESULT_COL_EXPORT[ci]); }
+        }
+        for (i, r) in rows.iter().enumerate() {
+            let mut rec: Vec<String> = Vec::new();
+            for (ci, _) in RESULT_COL_HEADERS.iter().enumerate() {
+                if !self.result_cols[ci] { continue; }
+                rec.push(match ci {
+                    0 => (i + 1).to_string(),
+                    1 => row_label(r),
+                    2 => format!("{:+.2}", r.delta("frame")),
+                    3 => format!("{:+.2}", r.delta("gpu")),
+                    4 => format!("{:+.2}", r.delta("cpu")),
+                    5 => r.tier.clone(),
+                    6 => r.n_pairs.to_string(),
+                    7 => r.n_samples.to_string(),
+                    8 => format!("{}/{}", r.n_dq, r.n_considered),
+                    9 => format!("{:.2}", r.sign_agreement),
+                    10 => r.confidence.to_string(),
+                    _ => String::new(),
+                });
+            }
+            out.push(rec);
+        }
+        self.export_csv("results.csv", &header, out);
+    }
+
+    fn ui_graphs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let choices = self.session_choices();
+            egui::ComboBox::from_label("data").selected_text(choices.get(self.result_sel).cloned().unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for (i, c) in choices.iter().enumerate() {
+                        if ui.selectable_value(&mut self.result_sel, i, c.clone()).clicked() { self.refresh_selected(); }
+                    }
+                });
+            if ui.button("Refresh analysis").clicked() { self.refresh_selected(); }
+            ui.label(egui::RichText::new("All graphs plot the same analysis as Results (same rows); each just re-ranks the top 10 by its own metric.").small().color(Color32::from_gray(150)));
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (idx, name) in GRAPH_KINDS.iter().enumerate() {
+                if ui.selectable_label(self.graph_sel == idx, *name).clicked() { self.graph_sel = idx; }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Redraw").clicked() { /* redraw happens every frame */ }
+            if ui.button("Export data CSV").clicked() {
+                if let Some(rep) = self.sel_rep.clone() {
+                    let rows: Vec<Vec<String>> = rep.rows.iter().map(|r| vec![r.avatar.clone(), format!("{:+.2}", r.delta("frame")), format!("{:+.2}", r.delta("gpu")), format!("{:+.2}", r.delta("cpu")), r.n_pairs.to_string(), r.confidence.to_string(), r.tier.clone()]).collect();
+                    self.export_csv("graph_data.csv", &["avatar", "dframe", "dgpu", "dcpu", "pairs", "conf", "confidence"], rows);
+                }
+            }
+            if let Some(rep) = &self.sel_rep {
+                ui.label(egui::RichText::new(format!("{} avatars · {} pairs", rep.rows.len(), rep.rows.iter().map(|r| r.n_pairs).sum::<usize>())).small().color(Color32::from_gray(150)));
+            }
+        });
+        egui::Frame::canvas(ui.style()).show(ui, |ui| {
+            let avail = ui.available_size();
+            let want = egui::vec2(avail.x.max(200.0), avail.y.max(160.0));
+            let (rect, _resp) = ui.allocate_at_least(want, Sense::hover());
+            let painter = ui.painter_at(rect);
+            self.draw_graph(&painter, rect, ui.ctx());
+        });
+    }
+
+    fn ui_custom(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Custom graph");
+        ui.label(egui::RichText::new("Same analysis as Results, re-ranked by the property you pick.").color(Color32::from_gray(160)));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Top X:");
+            ui.add(egui::Slider::new(&mut self.custom_topx, 1..=50).text("avatars"));
+            ui.label("Property:");
+            for (i, (name, _)) in CUSTOM_PROPS.iter().enumerate() {
+                if ui.selectable_label(self.custom_prop == i, *name).clicked() { self.custom_prop = i; }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Graph type:");
+            for (i, name) in CUSTOM_KINDS.iter().enumerate() {
+                if ui.selectable_label(self.custom_kind == i, *name).clicked() { self.custom_kind = i; }
+            }
+        });
+        ui.add_space(4.0);
+        egui::Frame::canvas(ui.style()).show(ui, |ui| {
+            let avail = ui.available_size();
+            let want = egui::vec2(avail.x.max(200.0), avail.y.max(160.0));
+            let (rect, _resp) = ui.allocate_at_least(want, Sense::hover());
+            let painter = ui.painter_at(rect);
+            let Some(rep) = self.sel_rep.clone() else {
+                painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                             "no data yet", egui::FontId::proportional(13.0), Color32::BLACK);
+                return;
+            };
+            let prop = CUSTOM_PROPS[self.custom_prop. min(CUSTOM_PROPS.len() - 1)].1;
+            match self.custom_kind {
+                1 => self.draw_split_limit(&painter, rect, &rep.rows, self.custom_topx),
+                2 => self.draw_custom_scatter(&painter, rect, &rep.rows, prop, self.custom_topx),
+                3 => self.draw_custom_bars(&painter, rect, &rep.rows, prop, self.custom_topx, true),
+                _ => self.draw_custom_bars(&painter, rect, &rep.rows, prop, self.custom_topx, false),
+            }
+        });
+    }
+
+    fn draw_custom_bars(&self, painter: &egui::Painter, rect: Rect,
+                        rows: &[crate::analysis::Row], prop: &str, limit: usize, from_zero: bool) {
+        painter.rect_filled(rect, 3.0, Color32::WHITE);
+        let mut entries: Vec<crate::analysis::Row> = rows.iter()
+            .filter(|r| r.n_pairs >= 2).cloned().collect();
+        entries.sort_by(|a, b| prop_value(b, prop).abs().partial_cmp(&prop_value(a, prop).abs()).unwrap());
+        entries.truncate(limit.max(1));
+        if entries.is_empty() {
+            painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                         "no avatars with >=2 pairs yet", egui::FontId::proportional(13.0), Color32::BLACK);
+            return;
+        }
+        let left = 340.0;
+        let plot_w = (rect.width() - left - 90.0).max(50.0);
+        let top = rect.top() + 30.0;
+        let plot_h = (rect.bottom() - top - 20.0).max(50.0);
+        let maxv = entries.iter().map(|r| prop_value(r, prop).abs() + prop_err(r, prop)).fold(0.0f64, f64::max).max(1e-6);
+        let origin_x = if from_zero { rect.left() + left } else { rect.left() + left + plot_w * 0.5 };
+        let x_of = |v: f64| if from_zero {
+            origin_x + (v.max(0.0) / maxv) as f32 * plot_w
+        } else {
+            origin_x + (v / maxv) as f32 * plot_w * 0.5
+        };
+        painter.line_segment([egui::pos2(origin_x, top), egui::pos2(origin_x, top + plot_h)], egui::Stroke::new(1.0, Color32::from_gray(120)));
+        let row_h = plot_h / entries.len() as f32;
+        for (i, r) in entries.iter().enumerate() {
+            let y = top + i as f32 * row_h + (row_h - 14.0) / 2.0;
+            painter.text(egui::pos2(rect.left() + left - 8.0, y + 7.0), egui::Align2::RIGHT_CENTER,
+                         two_line_label(r), egui::FontId::monospace(11.0), Color32::BLACK);
+            let v = prop_value(r, prop);
+            let (x0, x1) = if from_zero || v >= 0.0 { (origin_x, x_of(v)) } else { (x_of(v), origin_x) };
+            let color = match r.tier.as_str() {
+                "HIGH" => Color32::from_rgb(46, 125, 50),
+                "MEDIUM" => Color32::from_rgb(239, 108, 0),
+                "LOW" => Color32::from_rgb(220, 80, 40),
+                "VERY LOW" => Color32::from_gray(158),
+                _ => Color32::from_gray(158),
+            };
+            painter.rect(egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + 14.0)), 3.0, color, egui::Stroke::default());
+            let err = prop_err(r, prop);
+            if err > 0.0 && !from_zero {
+                let yc = y + 7.0;
+                let (xa, xb) = (x_of(v - err), x_of(v + err));
+                painter.line_segment([egui::pos2(xa, yc), egui::pos2(xb, yc)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.line_segment([egui::pos2(xa, yc - 4.0), egui::pos2(xa, yc + 4.0)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.line_segment([egui::pos2(xb, yc - 4.0), egui::pos2(xb, yc + 4.0)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.text(egui::pos2((xa + xb) / 2.0, yc), egui::Align2::CENTER_CENTER, sig3(v), egui::FontId::monospace(11.0), Color32::BLACK);
+            } else {
+                painter.text(egui::pos2(x1 + 6.0, y + 7.0), egui::Align2::LEFT_CENTER, sig3(v), egui::FontId::monospace(11.0), Color32::BLACK);
+            }
+        }
+    }
+
+    fn draw_custom_scatter(&self, painter: &egui::Painter, rect: Rect,
+                           rows: &[crate::analysis::Row], prop: &str, limit: usize) {
+        painter.rect_filled(rect, 3.0, Color32::WHITE);
+        let y_metric = if prop == "gpu" { "frame" } else { "gpu" };
+        let mut entries: Vec<&crate::analysis::Row> = rows.iter().filter(|r| r.n_pairs >= 2).collect();
+        entries.sort_by(|a, b| {
+            let ka = prop_value(a, prop).abs().max(a.delta(y_metric).abs());
+            let kb = prop_value(b, prop).abs().max(b.delta(y_metric).abs());
+            kb.partial_cmp(&ka).unwrap()
+        });
+        entries.truncate(limit.max(1));
+        if entries.is_empty() {
+            painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                         "no avatars with >=2 pairs yet", egui::FontId::proportional(13.0), Color32::BLACK);
+            return;
+        }
+        let left = 60.0;
+        let plot_w = (rect.width() - left - 30.0).max(50.0);
+        let top = rect.top() + 30.0;
+        let plot_h = (rect.bottom() - top - 40.0).max(50.0);
+        let xmax = entries.iter().map(|r| prop_value(r, prop).abs()).fold(0.0f64, f64::max).max(1e-6) * 1.1;
+        let ymax = entries.iter().map(|r| r.delta(y_metric).abs()).fold(0.0f64, f64::max).max(1e-6) * 1.1;
+        let sx = |x: f64| rect.left() + left + plot_w / 2.0 + (x / xmax) as f32 * plot_w / 2.0;
+        let sy = |y: f64| top + plot_h / 2.0 - (y / ymax) as f32 * plot_h / 2.0;
+        painter.line_segment([egui::pos2(rect.left() + left, sy(0.0)), egui::pos2(rect.left() + left + plot_w, sy(0.0))], egui::Stroke::new(1.0, Color32::GRAY));
+        painter.line_segment([egui::pos2(sx(0.0), top), egui::pos2(sx(0.0), top + plot_h)], egui::Stroke::new(1.0, Color32::GRAY));
+        painter.text(egui::pos2(rect.left() + 8.0, top - 8.0), egui::Align2::LEFT_BOTTOM,
+                     format!("x: {prop}   y: Δ{y_metric}"), egui::FontId::monospace(11.0), Color32::BLACK);
+        for r in &entries {
+            let color = match r.tier.as_str() {
+                "HIGH" => Color32::from_rgb(46, 125, 50),
+                "MEDIUM" => Color32::from_rgb(239, 108, 0),
+                "LOW" => Color32::from_rgb(220, 80, 40),
+                "VERY LOW" => Color32::from_gray(158),
+                _ => Color32::from_gray(158),
+            };
+            painter.circle_filled(egui::pos2(sx(prop_value(r, prop)), sy(r.delta(y_metric))), 3.0 + (r.n_pairs as f32).min(6.0), color);
+        }
+    }
+
+    fn draw_graph(&mut self, painter: &egui::Painter, rect: Rect, _ctx: &egui::Context) {
+        let Some(rep) = self.sel_rep.clone() else {
+            painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                         "no data yet", egui::FontId::proportional(13.0), Color32::BLACK);
+            return;
+        };
+        match GRAPH_KINDS[self.graph_sel] {
+            kind if kind.contains("GPU vs CPU") => self.draw_split_limit(painter, rect, &rep.rows, 10),
+            kind if kind.contains("worst GPU") => self.draw_bars(painter, rect, &rep.rows, "gpu", 10),
+            kind if kind.contains("worst CPU") => self.draw_bars(painter, rect, &rep.rows, "cpu", 10),
+            kind if kind.contains("largest") => self.draw_bars_max(painter, rect, &rep.rows),
+            _ => self.draw_bars(painter, rect, &rep.rows, "frame", 10),
+        }
+    }
+
+    /// Top 10 worst by the largest of Δframe / Δgpu / Δcpu per avatar;
+    /// the bar shows that winning metric's value.
+    fn draw_bars_max(&self, painter: &egui::Painter, rect: Rect, rows: &[crate::analysis::Row]) {
+        painter.rect_filled(rect, 3.0, Color32::WHITE);
+        let mut entries: Vec<(crate::analysis::Row, &'static str, f64, f64)> = rows.iter()
+            .filter(|r| r.n_pairs >= 2)
+            .map(|r| {
+                let (m, v) = ["frame", "gpu", "cpu"].iter()
+                    .map(|m| (*m, r.delta(m)))
+                    .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+                    .unwrap();
+                (r.clone(), m, v, r.err.get(m).copied().unwrap_or(0.0))
+            }).collect();
+        entries.sort_by(|a, b| b.2.abs().partial_cmp(&a.2.abs()).unwrap());
+        entries.truncate(10);
+        if entries.is_empty() {
+            painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                         "no avatars with >=2 pairs yet", egui::FontId::proportional(13.0), Color32::BLACK);
+            return;
+        }
+        let left = 340.0;
+        let plot_w = (rect.width() - left - 90.0).max(50.0);
+        let top = rect.top() + 30.0;
+        let plot_h = (rect.bottom() - top - 20.0).max(50.0);
+        let maxv = entries.iter().map(|(_, _, v, e)| v.abs() + e).fold(0.0f64, f64::max).max(1e-6);
+        let zero_x = rect.left() + left + plot_w * 0.5;
+        let x_of = |v: f64| zero_x + (v / maxv) as f32 * plot_w * 0.5;
+        painter.line_segment([egui::pos2(zero_x, top), egui::pos2(zero_x, top + plot_h)], egui::Stroke::new(1.0, Color32::from_gray(120)));
+        let row_h = plot_h / entries.len() as f32;
+        for (i, (r, m, v, err)) in entries.iter().enumerate() {
+            let y = top + i as f32 * row_h + (row_h - 14.0) / 2.0;
+            painter.text(egui::pos2(rect.left() + left - 8.0, y + 7.0), egui::Align2::RIGHT_CENTER,
+                         format!("{} ({m})", two_line_label(r)), egui::FontId::monospace(11.0), Color32::BLACK);
+            let (x0, x1) = if *v >= 0.0 { (zero_x, x_of(*v)) } else { (x_of(*v), zero_x) };
+            let color = if *v >= 0.0 { Color32::from_rgb(240, 100, 100) } else { Color32::from_rgb(80, 200, 130) };
+            painter.rect(egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + 14.0)), 3.0, color, egui::Stroke::default());
+            let yc = y + 7.0;
+            if *err > 0.0 {
+                let (xa, xb) = (x_of(v - err), x_of(v + err));
+                painter.line_segment([egui::pos2(xa, yc), egui::pos2(xb, yc)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.line_segment([egui::pos2(xa, yc - 4.0), egui::pos2(xa, yc + 4.0)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.line_segment([egui::pos2(xb, yc - 4.0), egui::pos2(xb, yc + 4.0)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.text(egui::pos2((xa + xb) / 2.0, yc), egui::Align2::CENTER_CENTER, sig3(*v), egui::FontId::monospace(11.0), Color32::BLACK);
+            } else {
+                painter.text(egui::pos2(x1 + 6.0, y + 7.0), egui::Align2::LEFT_CENTER, sig3(*v), egui::FontId::monospace(11.0), Color32::BLACK);
+            }
+        }
+    }
+
+    fn draw_bars(&self, painter: &egui::Painter, rect: Rect, rows: &[crate::analysis::Row], metric: &str, limit: usize) {
+        painter.rect_filled(rect, 3.0, Color32::WHITE);
+        let mut entries: Vec<crate::analysis::Row> = rows.iter()
+            .filter(|r| r.n_pairs >= 2).cloned().collect();
+        entries.sort_by(|a, b| b.delta(metric).abs().partial_cmp(&a.delta(metric).abs()).unwrap());
+        entries.truncate(limit.max(1));
+        if entries.is_empty() {
+            painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                         "no avatars with >=2 pairs yet", egui::FontId::proportional(13.0), Color32::BLACK);
+            return;
+        }
+        let left = 340.0;
+        let plot_w = (rect.width() - left - 90.0).max(50.0);
+        let top = rect.top() + 30.0;
+        let plot_h = (rect.bottom() - top - 20.0).max(50.0);
+        let maxv = entries.iter().map(|r| r.delta(metric).abs() + r.err.get(metric).copied().unwrap_or(0.0)).fold(0.0f64, f64::max).max(1e-6);
+        // Zero line in the middle of the plot area; negative bars go
+        // left into the plot, never over the name labels.
+        let zero_x = rect.left() + left + plot_w * 0.5;
+        let x_of = |v: f64| zero_x + (v / maxv) as f32 * plot_w * 0.5;
+        painter.line_segment([egui::pos2(zero_x, top), egui::pos2(zero_x, top + plot_h)], egui::Stroke::new(1.0, Color32::from_gray(120)));
+        let row_h = plot_h / entries.len() as f32;
+        for (i, r) in entries.iter().enumerate() {
+            let y = top + i as f32 * row_h + (row_h - 14.0) / 2.0;
+            painter.text(egui::pos2(rect.left() + left - 8.0, y + 7.0), egui::Align2::RIGHT_CENTER,
+                         two_line_label(r), egui::FontId::monospace(11.0), Color32::BLACK);
+            let v = r.delta(metric);
+            let (x0, x1) = if v >= 0.0 { (zero_x, x_of(v)) } else { (x_of(v), zero_x) };
+            let color = match r.tier.as_str() {
+                "HIGH" => Color32::from_rgb(46, 125, 50),
+                "MEDIUM" => Color32::from_rgb(239, 108, 0),
+                "LOW" => Color32::from_rgb(220, 80, 40),
+                "VERY LOW" => Color32::from_gray(158),
+                _ => Color32::from_gray(158),
+            };
+            painter.rect(egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + 14.0)), 3.0, color, egui::Stroke::default());
+            if let Some(err) = r.err.get(metric) {
+                let yc = y + 7.0;
+                let (xa, xb) = (x_of(v - err), x_of(v + err));
+                painter.line_segment([egui::pos2(xa, yc), egui::pos2(xb, yc)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.line_segment([egui::pos2(xa, yc - 4.0), egui::pos2(xa, yc + 4.0)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.line_segment([egui::pos2(xb, yc - 4.0), egui::pos2(xb, yc + 4.0)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                painter.text(egui::pos2((xa + xb) / 2.0, yc), egui::Align2::CENTER_CENTER,
+                             sig3(v), egui::FontId::monospace(11.0), Color32::BLACK);
+            } else {
+                painter.text(egui::pos2(x1 + 6.0, y + 7.0), egui::Align2::LEFT_CENTER,
+                             sig3(v), egui::FontId::monospace(11.0), Color32::BLACK);
+            }
+        }
+    }
+
+    fn draw_split_limit(&self, painter: &egui::Painter, rect: Rect, rows: &[crate::analysis::Row], limit: usize) {
+        painter.rect_filled(rect, 3.0, Color32::WHITE);
+        let mut entries: Vec<crate::analysis::Row> = rows.iter()
+            .filter(|r| r.n_pairs >= 2).cloned().collect();
+        entries.sort_by(|a, b| {
+            let ka = a.delta("gpu").abs().max(a.delta("cpu").abs());
+            let kb = b.delta("gpu").abs().max(b.delta("cpu").abs());
+            kb.partial_cmp(&ka).unwrap()
+        });
+        entries.truncate(limit.max(1));
+        if entries.is_empty() {
+            painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
+                         "no avatars with >=2 pairs yet", egui::FontId::proportional(13.0), Color32::BLACK);
+            return;
+        }
+        let left = 340.0;
+        let plot_w = (rect.width() - left - 90.0).max(50.0);
+        let top = rect.top() + 30.0;
+        let plot_h = (rect.bottom() - top - 20.0).max(50.0);
+        let maxv = entries.iter().flat_map(|r| ["gpu", "cpu"].iter().map(move |m| r.delta(m).abs() + r.err.get(*m).copied().unwrap_or(0.0))).fold(0.0f64, f64::max).max(1e-6);
+        let zero_x = rect.left() + left + plot_w * 0.5;
+        let x_of = |v: f64| zero_x + (v / maxv) as f32 * plot_w * 0.5;
+        let row_h = plot_h / entries.len() as f32;
+        for (i, r) in entries.iter().enumerate() {
+            let y0 = top + i as f32 * row_h;
+            painter.text(egui::pos2(rect.left() + left - 8.0, y0 + row_h / 2.0), egui::Align2::RIGHT_CENTER,
+                         two_line_label(r), egui::FontId::monospace(11.0), Color32::BLACK);
+            for (j, (m, color)) in [("gpu", Color32::from_rgb(239, 108, 0)), ("cpu", Color32::from_rgb(21, 101, 192))].iter().enumerate() {
+                let v = r.delta(m);
+                let y = y0 + j as f32 * (row_h / 2.0);
+                let (x0, x1) = if v >= 0.0 { (zero_x, x_of(v)) } else { (x_of(v), zero_x) };
+                painter.rect(egui::Rect::from_min_max(egui::pos2(x0, y + 2.0), egui::pos2(x1, y + row_h / 2.0 - 2.0)), 0.0, *color, egui::Stroke::default());
+                let yc = y + row_h / 4.0;
+                if let Some(err) = r.err.get(*m) {
+                    let (xa, xb) = (x_of(v - err), x_of(v + err));
+                    painter.line_segment([egui::pos2(xa, yc), egui::pos2(xb, yc)], egui::Stroke::new(2.0, Color32::from_gray(120)));
+                    painter.text(egui::pos2((xa + xb) / 2.0, yc), egui::Align2::CENTER_CENTER,
+                                 sig3(v), egui::FontId::monospace(10.0), Color32::BLACK);
+                }
+            }
+        }
+    }
+
+    fn ui_details(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Details");
+        ui.horizontal(|ui| {
+            ui.label("filter:");
+            ui.text_edit_singleline(&mut self.details_query);
+            if ui.button("Export details CSV").clicked() { self.export_details(); }
+            if ui.button("Export selected pairs CSV").clicked() { self.export_selected_pairs(); }
+        });
+        let Some(rep) = self.sel_rep.as_ref() else { ui.label("no data yet"); return; };
+        let q = self.details_query.to_lowercase();
+        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+          egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.set_min_width(1100.0);
+            egui::Grid::new("details").striped(true).show(ui, |ui| {
+                for h in ["avatar", "worn by", "pairs", "samples", "DQ", "direc", "Δframe", "Δgpu", "Δcpu", "agree", "conf", "confidence", "drift"] {
+                    ui.label(egui::RichText::new(h).strong().color(Color32::from_gray(170)));
+                }
+                ui.end_row();
+                for (idx, r) in rep.rows.iter().enumerate() {
+                    if !q.is_empty() && !r.avatar.to_lowercase().contains(&q) && !r.worn_by.to_lowercase().contains(&q) { continue; }
+                    let sel = self.detail_selected == Some(idx);
+                    if ui.selectable_label(sel, &row_label(r)).clicked() { self.detail_selected = Some(idx); }
+                    ui.label(&r.worn_by);
+                    ui.label(r.n_pairs.to_string());
+                    ui.label(r.n_samples.to_string());
+                    ui.label(format!("{}/{}", r.n_dq, r.n_considered));
+                    ui.label(format!("{} h2s / {} s2h / {} switch", r.n_h2s, r.n_s2h, r.n_switch));
+                    ui.label(egui::RichText::new(delta_text(r.delta("frame"))).color(if r.delta("frame") >= 0.0 { BAD } else { GOOD }));
+                    ui.label(egui::RichText::new(delta_text(r.delta("gpu"))).color(if r.delta("gpu") >= 0.0 { BAD } else { GOOD }));
+                    ui.label(egui::RichText::new(delta_text(r.delta("cpu"))).color(if r.delta("cpu") >= 0.0 { BAD } else { GOOD }));
+                    ui.label(format!("{:.2}", r.sign_agreement));
+                    ui.label(r.confidence.to_string());
+                    ui.label(egui::RichText::new(&r.tier).strong().color(tier_color(&r.tier)));
+                    ui.label(if r.drift_confounded { "yes" } else { "" });
+                    ui.end_row();
+                }
+            });
+          });
+        });
+        // selected avatar detail pane
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("selected avatar").strong());
+            match self.detail_selected.and_then(|i| rep.rows.get(i)) {
+                Some(r) => {
+                    let txt = self.detail_text(rep, r);
+                    ui.monospace(&txt);
+                }
+                None => { ui.label(egui::RichText::new("pick an avatar row to see its pairs, steady states and hitches").color(Color32::from_gray(150))); }
+            }
+        });
+    }
+
+    fn detail_text(&self, rep: &Rep, r: &crate::analysis::Row) -> String {
+        use crate::parse::hhmmss;
+        let mut lines = vec![
+            format!("avatar: {}   (name: {})", r.avatar, r.avatar_name),
+            format!("worn by: {}", r.worn_by),
+            format!("pairs: {} (h2s {} / s2h {})   toggle samples: {}   disqualified: {}   kept: {}   sign agreement: {:.2}   confidence: {}/100 ({})   drift_confounded: {}",
+                r.n_pairs, r.n_h2s, r.n_s2h, r.n_samples, r.n_dq, r.n_pairs, r.sign_agreement, r.confidence, r.tier, r.drift_confounded),
+            String::new(), "Δ (shown − hidden, ms):".into(),
+        ];
+        for m in ["frame", "gpu", "cpu"] {
+            lines.push(format!("  {:6} Δ {:+.3} (weighted {:+.3})  agree {:.2}  h2s {:?}  s2h {:?}  world SNR {:?} (sigma {:?})",
+                m, r.delta(m), r.weighted.get(m).copied().unwrap_or(0.0),
+                r.agree.get(m).copied().unwrap_or(0.0), r.h2s.get(m), r.s2h.get(m),
+                r.world_snr.get(m), r.world_sigma.get(m)));
+        }
+        lines.push(String::new());
+        lines.push("pairs (all sessions pooled):".into());
+        for (user, pairs) in &rep.results {
+            if !r.user_ids.split(';').any(|u| u.trim() == user) { continue; }
+            lines.push(format!("  {user} ({})", rep.namemap.get(user).map(|s| s.as_str()).unwrap_or(user)));
+            for pc in pairs {
+                if let Some(skip) = &pc.skip {
+                    lines.push(format!("    {:>3}  SKIP {}", pc.direction, skip));
+                } else {
+                    let d = ["frame", "gpu", "cpu"].iter().filter_map(|m| pc.stats.get(*m).map(|st| format!("Δ{m}={:+.2}", st.2))).collect::<Vec<_>>().join(" ");
+                    lines.push(format!("    {:>3}  hide[{}..{}] show[{}..{}] {} [{}]",
+                        pc.direction, hhmmss(pc.hide.0), pc.hide.1.map(hhmmss).unwrap_or_else(|| "open".into()),
+                        hhmmss(pc.show.0), pc.show.1.map(hhmmss).unwrap_or_else(|| "open".into()),
+                        d, pc.worn_avatar.as_deref().unwrap_or("?")));
+                }
+            }
+        }
+        let steady: Vec<_> = rep.steady.iter().filter(|st| r.user_ids.split(';').any(|u| u.trim() == st.user)).collect();
+        if !steady.is_empty() {
+            lines.push(String::new());
+            lines.push("steady-state medians (settle-excluded, ms):".into());
+            for st in steady {
+                let cells = ["frame", "gpu", "cpu"].iter().map(|m| format!("{m}={}", st.medians.get(*m).and_then(|v| *v).map_or("-".into(), |v| format!("{v:.2}")))).collect::<Vec<_>>().join(" ");
+                lines.push(format!("  {} [{}] n={}  {}", st.user, st.state, st.frames, cells));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn export_details(&mut self) {
+        let Some(rep) = self.sel_rep.clone() else { return };
+        let rows: Vec<Vec<String>> = rep.rows.iter().map(|r| vec![r.avatar.clone(), r.worn_by.clone(), r.n_pairs.to_string(),
+            format!("{} h2s / {} s2h", r.n_h2s, r.n_s2h), format!("{:+.2}", r.delta("frame")), format!("{:+.2}", r.delta("gpu")),
+            format!("{:+.2}", r.delta("cpu")), format!("{:.2}", r.sign_agreement), r.confidence.to_string(), r.tier.clone(),
+            if r.drift_confounded { "yes".into() } else { String::new() }]).collect();
+        self.export_csv("details.csv", &["avatar", "worn", "pairs", "direc", "dframe", "dgpu", "dcpu", "agree", "conf", "confidence", "drift"], rows);
+    }
+
+    fn export_selected_pairs(&mut self) {
+        let Some(rep) = self.sel_rep.clone() else { return };
+        let Some(r) = self.detail_selected.and_then(|i| rep.rows.get(i)).cloned() else {
+            self.status_msg = "select an avatar first".into(); return;
+        };
+        let mut rows = Vec::new();
+        for (user, pairs) in &rep.results {
+            if !r.user_ids.split(';').any(|u| u.trim() == user) { continue; }
+            for pc in pairs {
+                rows.push(vec![user.clone(), pc.direction.clone(), pc.hide.0.to_string(),
+                    pc.hide.1.map(|v| v.to_string()).unwrap_or_default(), pc.show.0.to_string(),
+                    pc.show.1.map(|v| v.to_string()).unwrap_or_default(),
+                    pc.stats.get("frame").map(|st| format!("{:.2}", st.2)).unwrap_or_default(),
+                    pc.stats.get("gpu").map(|st| format!("{:.2}", st.2)).unwrap_or_default(),
+                    pc.stats.get("cpu").map(|st| format!("{:.2}", st.2)).unwrap_or_default(),
+                    pc.worn_avatar.clone().unwrap_or_default()]);
+            }
+        }
+        self.export_csv(&format!("pairs_{}.csv", r.avatar.replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '_', "_")), &["user", "direction", "hide_start", "hide_end", "show_start", "show_end", "d_frame", "d_gpu", "d_cpu", "worn_avatar"], rows);
+    }
+
+
+    fn ui_debug(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Debug");
+        let st = self.rec_status();
+        let diag: Vec<(&str, String)> = vec![
+            ("time", parse::iso_utc(now_epoch())),
+            ("recording", st.as_ref().map_or("idle".into(), |x| format!("{} ({:.1} min)", if x.running { "RECORDING" } else { "stopped" }, x.elapsed / 60.0))),
+            ("session", self.rec.as_ref().map_or("—".into(), |r| r.lock().map(|g| g.out_dir.display().to_string()).unwrap_or_default())),
+            ("frames/events", st.as_ref().map_or("—".into(), |x| format!("{} frames / {} events", x.frames, x.events))),
+            ("steamvr", st.as_ref().and_then(|x| x.openvr.clone()).map(|v| format!("{v} stride {} ", st.as_ref().and_then(|x| x.stride).map(|s| s.to_string()).unwrap_or_default())).unwrap_or_else(|| "not connected".into())),
+            ("log file", st.as_ref().and_then(|x| x.log_file.clone()).map(|f| PathBuf::from(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_else(|| "—".into())),
+            ("sessions", format!("{} stored", session_dirs(&self.sessions_base()).len())),
+            ("last incremental", format!("{:?} ({:?} ms)", self.last_inc_time, self.last_inc_ms)),
+            ("last full analysis", format!("{:?} ({:?} ms)", self.last_full_time, self.last_full_ms)),
+            ("pool", format!("{} pairs pooled", self.pool_len)),
+            ("config", format!("poll={}s metrics={}", self.cfg.get("poll_s").map(|v| v.to_string()).unwrap_or_else(|| "0.03".into()), self.cfg.get("metrics").map(|v| v.to_string()).unwrap_or_else(|| "\"frame,gpu,cpu\"".into()))),
+        ];
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            for (k, v) in &diag {
+                ui.horizontal(|ui| { ui.label(egui::RichText::new(format!("{k}:")).monospace().color(Color32::from_gray(150))); ui.monospace(v); });
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("analysis history").strong());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for l in self.debug_log.iter().rev() { ui.monospace(l); }
+                if self.debug_log.is_empty() { ui.label(egui::RichText::new("no entries yet").color(Color32::from_gray(140))); }
+            });
+        });
+    }
+
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Settings");
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("app behavior").strong());
+            let mut ov = self.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            if ui.checkbox(&mut ov, "In-headset dashboard overlay (HTTP server, off by default)").changed() {
+                self.cfg.insert("overlay_enabled".into(), serde_json::json!(ov));
+                crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+                if ov {
+                    let port = self.cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(8117) as u16;
+                    let _ = overlay::start_overlay_server(self.overlay_state.clone(), port);
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Install...").clicked() {
+                    self.status_msg = crate::steamvr::install_all(None, true, true, true, None).join(" | ");
+                }
+                if ui.button("Uninstall...").clicked() { crate::steamvr::uninstall_all(None, false); }
+            });
+            ui.label(egui::RichText::new("Install registers the app with SteamVR (autostart); Uninstall removes it.").small().color(Color32::from_gray(150)));
+        });
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("locations").strong());
+            let mut out_dir = cfg_str(&self.cfg, "out_dir").unwrap_or_default();
+            ui.horizontal(|ui| { ui.label("sessions:"); ui.text_edit_singleline(&mut out_dir); });
+            if ui.button("Save locations").clicked() {
+                self.cfg.insert("out_dir".into(), if out_dir.is_empty() { serde_json::Value::Null } else { serde_json::json!(out_dir) });
+                crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+            }
+            let mut log_dir = cfg_str(&self.cfg, "log_dir").unwrap_or_default();
+            ui.horizontal(|ui| { ui.label("log dir:  "); ui.text_edit_singleline(&mut log_dir); });
+            if ui.button("Save log dir").clicked() {
+                self.cfg.insert("log_dir".into(), if log_dir.is_empty() { serde_json::Value::Null } else { serde_json::json!(log_dir) });
+                crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+            }
+            ui.monospace(format!("sessions: {}", self.sessions_base().display()));
+            ui.monospace(format!("exe: {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+        });
+        if !self.status_msg.is_empty() { ui.label(egui::RichText::new(self.status_msg.clone()).monospace()); }
+    }
+}
+
+pub fn run_gui(config: Option<PathBuf>, tab: Option<usize>) {
+    let cfg = crate::io::load_config(config.as_deref());
+    let mut app = App::new(cfg, config);
+    if let Some(t) = tab { app.tab = t.min(6); }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([700.0, 450.0]),
+        ..Default::default()
+    };
+    let r = eframe::run_native("Benchmark Your Friends", options, Box::new(move |_cc| Ok(Box::new(app))));
+    eprintln!("run_native -> {r:?}");
+}

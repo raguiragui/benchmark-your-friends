@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1-alpha)"
+        required: true
+        default: "v0.1-alpha"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/benchmark-your-friends.exe dist/
+          Compress-Archive -Path dist/* -DestinationPath benchmark-your-friends-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-your-friends-windows
+          path: benchmark-your-friends-windows.zip
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-your-friends-windows
+      - name: Create tag (manual run)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git tag "${{ inputs.version }}" || true
+          git push origin "${{ inputs.version }}" || true
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.version }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" benchmark-your-friends-windows.zip --clobber
+          else
+            gh release create "$TAG" benchmark-your-friends-windows.zip \
+              --title "Benchmark Your Friends $TAG" \
+              --notes "0.1 alpha build. Extract the zip and run benchmark-your-friends.exe. To make it start and stop with SteamVR, open Settings -> Install in the app."
+          fi
