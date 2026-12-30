@@ -51,7 +51,7 @@ pub struct App {
     custom_prop: usize,
     custom_kind: usize,
     purge_confirm: bool,
-    save_graph_rect: Option<egui::Rect>,
+    save_graph_pending: Option<(egui::Rect, PathBuf)>,
 }
 
 /// One completed background incremental-analysis pass.
@@ -351,7 +351,7 @@ impl App {
             last_inc_time: None, last_full_time: None,
             debug_log: vec![], status_msg: "ready".into(), details_query: String::new(),
             result_sel: 0, detail_selected: None, log_text: String::new(), probe_text: String::new(),
-            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, save_graph_rect: None,
+            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, save_graph_pending: None,
         };
         // in-headset overlay: opt-in setting, off by default
         if app.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -447,20 +447,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
-        if self.save_graph_rect.is_some() {
-            let mut done = false;
+        if self.save_graph_pending.is_some() {
             ctx.input(|i| {
                 for ev in &i.events {
                     if let egui::Event::Screenshot { image, .. } = ev {
-                        if let Some(rect) = self.save_graph_rect.take() {
-                            self.save_graph_image(image, rect, ctx.pixels_per_point());
-                            done = true;
+                        if let Some((rect, path)) = self.save_graph_pending.take() {
+                            self.save_graph_image(image, rect, ctx.pixels_per_point(), path);
                         }
                         break;
                     }
                 }
             });
-            let _ = done;
         }
         // auto-start recording on launch (once)
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -628,7 +625,7 @@ impl App {
         }
     }
 
-    fn save_graph_image(&mut self, image: &egui::ColorImage, rect: egui::Rect, ppp: f32) {
+    fn save_graph_image(&mut self, image: &egui::ColorImage, rect: egui::Rect, ppp: f32, path: PathBuf) {
         let x0 = (rect.min.x * ppp).round().max(0.0) as usize;
         let y0 = (rect.min.y * ppp).round().max(0.0) as usize;
         let x1 = ((rect.max.x * ppp).round() as usize).min(image.width());
@@ -641,9 +638,7 @@ impl App {
                 pixels.extend_from_slice(&[c.r(), c.g(), c.b(), c.a()]);
             }
         }
-        let dir = crate::steamvr::resolve_install_dir(None).join("shots");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("graph_{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
         match write_png_rgba(&path, x1 - x0, y1 - y0, &pixels) {
             Ok(()) => self.status_msg = format!("saved graph to {}", path.display()),
             Err(e) => self.status_msg = format!("graph save failed: {e}"),
@@ -928,8 +923,14 @@ impl App {
             let (rect, resp) = ui.allocate_at_least(want, Sense::hover());
             resp.context_menu(|ui| {
                 if ui.button(self.tr("Save graph to disk", "グラフを保存")).clicked() {
-                    self.save_graph_rect = Some(rect);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    let default_name = format!("graph_{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PNG image", &["png"])
+                        .set_file_name(default_name)
+                        .save_file() {
+                        self.save_graph_pending = Some((rect, path));
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    }
                     ui.close_menu();
                 }
             });
@@ -963,8 +964,14 @@ impl App {
             let (rect, resp) = ui.allocate_at_least(want, Sense::hover());
             resp.context_menu(|ui| {
                 if ui.button(self.tr("Save graph to disk", "グラフを保存")).clicked() {
-                    self.save_graph_rect = Some(rect);
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    let default_name = format!("graph_{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PNG image", &["png"])
+                        .set_file_name(default_name)
+                        .save_file() {
+                        self.save_graph_pending = Some((rect, path));
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    }
                     ui.close_menu();
                 }
             });
