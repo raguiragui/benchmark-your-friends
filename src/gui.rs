@@ -106,20 +106,20 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
     }
 }
 
-const GRAPH_KINDS: [&str; 4] = [
-    "Top 10 worst (largest Δ, any metric)",
-    "Top 10 worst GPU (Δgpu + error bars)",
-    "Top 10 worst CPU (Δcpu + error bars)",
-    "GPU vs CPU split (top 10)",
+const GRAPH_KINDS: [(&str, &str); 4] = [
+    ("Top 10 worst (largest Δ, any metric)", "最悪上位 10 件（最大 Δ）"),
+    ("Top 10 worst GPU (Δgpu + error bars)", "最悪 GPU 上位 10 件（Δgpu + エラーバー）"),
+    ("Top 10 worst CPU (Δcpu + error bars)", "最悪 CPU 上位 10 件（Δcpu + エラーバー）"),
+    ("GPU vs CPU split (top 10)", "GPU / CPU 内訳（上位 10 件）"),
 ];
 
 const CUSTOM_PROPS: [(&str, &str); 6] = [
     ("Δframe", "frame"), ("Δgpu", "gpu"), ("Δcpu", "cpu"),
     ("confidence", "confidence"), ("pairs", "pairs"), ("sign agreement", "agree"),
 ];
-const CUSTOM_KINDS: [&str; 4] = [
-    "Bars (+ error bars)", "GPU vs CPU split",
-    "Scatter (property vs Δgpu)", "Bars from zero (confidence/pairs)",
+const CUSTOM_KINDS: [(&str, &str); 4] = [
+    ("Bars (+ error bars)", "バー（+ エラーバー）"), ("GPU vs CPU split", "GPU / CPU 内訳"),
+    ("Scatter (property vs Δgpu)", "散布図（プロパティ vs Δgpu）"), ("Bars from zero (confidence/pairs)", "ゼロ起点バー（信頼度 / ペア数）"),
 ];
 
 fn prop_value(r: &crate::analysis::Row, prop: &str) -> f64 {
@@ -395,7 +395,7 @@ impl eframe::App for App {
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             self.on_start();
-            self.log_text = "Recording. Toggle avatars on and off in vrchat to collect data. Please wait at least 5 seconds between toggle, and repeat at least 5 times per avatar. Try not to move around or close your menu during those 5 seconds.".into();
+            self.log_text = if self.is_jp() { "記録中です。VRChat でアバターを表示 / 非表示に切り替えてください。切り替えの間は 5 秒以上あけ、1 アバターにつき少なくとも 5 回繰り返してください。その 5 秒の間は移動したりメニューを閉じたりしないでください。".into() } else { "Recording. Toggle avatars on and off in vrchat to collect data. Please wait at least 5 seconds between toggle, and repeat at least 5 times per avatar. Try not to move around or close your menu during those 5 seconds.".into() };
         }
         // live tick (~4 Hz): poll OpenVR + log tail, drain events into feed
         static LAST_LIVE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -438,7 +438,7 @@ impl eframe::App for App {
         egui::SidePanel::left("nav").resizable(false).default_width(190.0).show(ctx, |ui| {
             ui.add_space(4.0);
             ui.label(egui::RichText::new("Benchmark Your Friends").heading());
-            ui.label(egui::RichText::new("avatar show/hide x SteamVR frametimes").small().color(Color32::from_gray(150)));
+            ui.label(egui::RichText::new(self.tr("avatar show/hide x SteamVR frametimes", "アバター表示/非表示 × SteamVR フレームタイム")).small().color(Color32::from_gray(150)));
             ui.add_space(10.0);
             ui.separator();
             let nav: [(&str, &str, &str); 7] = [
@@ -452,11 +452,11 @@ impl eframe::App for App {
             ui.add_space(12.0);
             ui.separator();
             let st = self.rec_status();
-            if st.as_ref().map_or(false, |x| x.running) { ui.label(egui::RichText::new("● RECORDING").color(GOOD)); }
-            else if st.is_some() { ui.label(egui::RichText::new("■ stopped").color(WARN)); }
-            else { ui.label(egui::RichText::new("idle").color(Color32::GRAY)); }
+            if st.as_ref().map_or(false, |x| x.running) { ui.label(egui::RichText::new(if self.is_jp() { "● 記録中" } else { "● RECORDING" }).color(GOOD)); }
+            else if st.is_some() { ui.label(egui::RichText::new(self.tr("■ stopped", "■ 停止")).color(WARN)); }
+            else { ui.label(egui::RichText::new(self.tr("idle", "待機中")).color(Color32::GRAY)); }
             if let Some(st) = st {
-                ui.label(egui::RichText::new(format!("{} frames · {} events", st.frames, st.events)).small().monospace());
+                ui.label(egui::RichText::new(format!("{} {} · {} {}", st.frames, self.tr("frames", "フレーム"), st.events, self.tr("events", "イベント"))).small().monospace());
             }
             if self.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
                 ui.label(egui::RichText::new(format!("overlay 127.0.0.1:{}", self.cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(8117))).small().monospace());
@@ -470,10 +470,10 @@ impl eframe::App for App {
                     if recording { self.on_stop(); } else { self.on_start(); }
                 }
                 if let Some(st) = self.rec_status() {
-                    ui.label(egui::RichText::new(format!("{}  {:02}:{:02}", if st.running { "● RECORDING" } else { "■ stopped" }, (st.elapsed / 60.0) as i64, (st.elapsed % 60.0) as i64)).color(if st.running { GOOD } else { WARN }));
-                    ui.label(egui::RichText::new(format!("{} frames · {} events", st.frames, st.events)).monospace());
+                    ui.label(egui::RichText::new(format!("{}  {:02}:{:02}", if st.running { if self.is_jp() { "● 記録中" } else { "● RECORDING" } } else { self.tr("■ stopped", "■ 停止") }, (st.elapsed / 60.0) as i64, (st.elapsed % 60.0) as i64)).color(if st.running { GOOD } else { WARN }));
+                    ui.label(egui::RichText::new(format!("{} {} · {} {}", st.frames, self.tr("frames", "フレーム"), st.events, self.tr("events", "イベント"))).monospace());
                 } else {
-                    ui.label("idle");
+                    ui.label(self.tr("idle", "待機中"));
                 }
             });
         });
@@ -528,7 +528,7 @@ impl App {
     }
 
     fn session_choices(&self) -> Vec<String> {
-        let mut v = vec!["All sessions (pooled)".to_string()];
+        let mut v = vec![if self.is_jp() { "すべてのセッション（統合）".to_string() } else { "All sessions (pooled)".to_string() }];
         for d in session_dirs(&self.sessions_base()) { v.push(d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()); }
         v
     }
@@ -580,28 +580,37 @@ impl App {
 impl App {
     fn ui_record(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.tr("Live capture", "ライブキャプチャ"));
-        ui.label(egui::RichText::new("Recording starts automatically on launch. Close the window to stop.").color(Color32::from_gray(160)));
+        ui.label(egui::RichText::new(self.tr("Recording starts automatically on launch. Close the window to stop.", "起動時に自動で記録を開始します。ウィンドウを閉じると停止します。")).color(Color32::from_gray(160)));
         ui.add_space(6.0);
         // stat cards: wrap to the window width instead of a fixed row
         let st = self.rec_status();
         ui.horizontal_wrapped(|ui| {
-            stat_card(ui, "FRAMES", &st.as_ref().map_or("0".into(), |x| x.frames.to_string()), st.as_ref().and_then(|x| x.rate.map(|r| format!("{r:.1} f/s"))).unwrap_or_default().as_str());
-            stat_card(ui, "EVENTS", &st.as_ref().map_or("0".into(), |x| x.events.to_string()), "");
-            stat_card(ui, "MED GPU", &st.as_ref().and_then(|x| x.med_gpu).map_or("—".into(), |v| format!("{v:.1} ms")), "");
-            stat_card(ui, "OPENVR", st.as_ref().and_then(|x| x.openvr.clone()).unwrap_or_else(|| "connecting…".into()).as_str(), st.as_ref().and_then(|x| x.stride).map(|v| format!("stride {v}")).unwrap_or_default().as_str());
+            stat_card(ui, self.tr("FRAMES", "フレーム"), &st.as_ref().map_or("0".into(), |x| x.frames.to_string()), st.as_ref().and_then(|x| x.rate.map(|r| format!("{r:.1} f/s"))).unwrap_or_default().as_str());
+            stat_card(ui, self.tr("EVENTS", "イベント"), &st.as_ref().map_or("0".into(), |x| x.events.to_string()), "");
+            stat_card(ui, self.tr("MED GPU", "中央値 GPU"), &st.as_ref().and_then(|x| x.med_gpu).map_or("—".into(), |v| format!("{v:.1} ms")), "");
+            stat_card(ui, self.tr("OPENVR", "OpenVR"), st.as_ref().and_then(|x| x.openvr.clone()).unwrap_or_else(|| self.tr("connecting…", "接続中…").into()).as_str(), st.as_ref().and_then(|x| x.stride).map(|v| format!("stride {v}")).unwrap_or_default().as_str());
         });
         ui.add_space(6.0);
         if let Some(st) = &st {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new(format!("state: {}   scene: {} ({})", if st.running { "● RECORDING" } else { "stopped" }, if st.scene_app.is_empty() { "?" } else { &st.scene_app }, if st.scene_pid == 0 { "—".to_string() } else { st.scene_pid.to_string() })).monospace());
-                ui.label(egui::RichText::new(format!("openvr: {} · connects {} · errors {}", st.openvr.clone().unwrap_or_else(|| "connecting…".into()), st.connects, st.errors)).monospace());
+                ui.label(egui::RichText::new(format!("{}: {}   {}: {} ({})", self.tr("state", "状態"), if st.running { if self.is_jp() { "● 記録中" } else { "● RECORDING" } } else { self.tr("stopped", "停止") }, self.tr("scene", "シーン"), if st.scene_app.is_empty() { "?" } else { &st.scene_app }, if st.scene_pid == 0 { "—".to_string() } else { st.scene_pid.to_string() })).monospace());
+                ui.label(egui::RichText::new(format!("{}: {} · {} {} · {} {}", self.tr("openvr", "OpenVR"), st.openvr.clone().unwrap_or_else(|| self.tr("connecting…", "接続中…").into()), self.tr("connects", "接続"), st.connects, self.tr("errors", "エラー"), st.errors)).monospace());
                 if let Some(f) = &st.log_file { ui.label(egui::RichText::new(format!("log: {}", PathBuf::from(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).monospace()); }
             });
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("events feed:");
-            for (name, val) in self.feed_filter.iter_mut() { ui.checkbox(val, name.clone()); }
+            ui.label(self.tr("events feed:", "イベントフィード:"));
+            let jp = self.is_jp();
+            for (name, val) in self.feed_filter.iter_mut() {
+                let label = match name.as_str() {
+                    "show/hide" => if jp { "表示/非表示" } else { "show/hide" },
+                    "joined/left" => if jp { "参加/退出" } else { "joined/left" },
+                    "context" => if jp { "コンテキスト" } else { "context" },
+                    _ => if jp { "メタ/メモ" } else { "meta/notes" },
+                };
+                ui.checkbox(val, label);
+            }
         });
         egui::Frame::group(ui.style()).show(ui, |ui| {
             let feed_h = (ui.available_height() - 200.0).clamp(120.0, 4000.0);
@@ -618,25 +627,25 @@ impl App {
                     });
                     shown += 1; if shown > 200 { break; }
                 }
-                if shown == 0 { ui.label(egui::RichText::new("no events yet — toggle an avatar in VRChat").color(Color32::from_gray(140))); }
+                if shown == 0 { ui.label(egui::RichText::new(self.tr("no events yet — toggle an avatar in VRChat", "まだイベントがありません — VRChat でアバターを表示/非表示にしてください")).color(Color32::from_gray(140))); }
             });
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.horizontal_wrapped(|ui| {
         let mut openvr = self.cfg.get("openvr").and_then(|v| v.as_bool()).unwrap_or(true);
-            if ui.checkbox(&mut openvr, "OpenVR frametimes").changed() {
+            if ui.checkbox(&mut openvr, self.tr("OpenVR frametimes", "OpenVR フレームタイム")).changed() {
                 self.cfg.insert("openvr".into(), serde_json::json!(openvr));
                 crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
             }
-            if ui.button("Analyze last session").clicked() { self.refresh_results(); }
-            if ui.button("Probe SteamVR").clicked() {
+            if ui.button(self.tr("Analyze last session", "直前のセッションを分析")).clicked() { self.refresh_results(); }
+            if ui.button(self.tr("Probe SteamVR", "SteamVR を確認")).clicked() {
                 match crate::openvr::OpenVrClient::new().1 {
-                    Ok(()) => self.probe_text = "SteamVR connected".into(),
+                    Ok(()) => self.probe_text = if self.is_jp() { "SteamVR に接続しました".into() } else { "SteamVR connected".into() },
                     Err(e) => self.probe_text = format!("probe: {e}"),
                 }
             }
-            if ui.button("Open sessions folder").clicked() { self.open_sessions_folder(); }
+            if ui.button(self.tr("Open sessions folder", "セッションフォルダを開く")).clicked() { self.open_sessions_folder(); }
         });
         });
         if !self.probe_text.is_empty() { ui.label(egui::RichText::new(self.probe_text.clone()).monospace()); }
@@ -686,29 +695,28 @@ impl App {
         ui.horizontal(|ui| {
             let choices = self.session_choices();
             if choices.len() > (self.result_sel + 0).min(usize::MAX) {
-                egui::ComboBox::from_label("data").selected_text(choices.get(self.result_sel).cloned().unwrap_or_default())
+                egui::ComboBox::from_label(self.tr("data", "データ")).selected_text(choices.get(self.result_sel).cloned().unwrap_or_default())
                     .show_ui(ui, |ui| {
                         for (i, c) in choices.iter().enumerate() {
                             if ui.selectable_value(&mut self.result_sel, i, c.clone()).clicked() { self.refresh_selected(); }
                         }
                     });
             }
-            if ui.button("Refresh analysis").clicked() { self.refresh_selected(); }
-            if ui.button("Export to CSV").clicked() { self.export_results_current(); }
+            if ui.button(self.tr("Refresh analysis", "分析を更新")).clicked() { self.refresh_selected(); }
+            if ui.button(self.tr("Export to CSV", "CSV にエクスポート")).clicked() { self.export_results_current(); }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Columns:");
+            ui.label(self.tr("Columns:", "列:"));
             for (i, h) in RESULT_COL_HEADERS.iter().enumerate() {
                 ui.checkbox(&mut self.result_cols[i], *h);
             }
         });
         let Some(rep) = self.sel_rep.as_ref() else {
-            ui.label(egui::RichText::new("no data yet — record a session first").color(Color32::from_gray(160)));
+            ui.label(egui::RichText::new(self.tr("no data yet — record a session first", "データがありません — まずセッションを記録してください")).color(Color32::from_gray(160)));
             return;
         };
         let n_pairs: usize = rep.rows.iter().map(|r| r.n_pairs).sum();
-        let summary = format!("{} avatars · {} pairs · HIGH {} · MEDIUM {} · LOW {} · VERY LOW {}",
-            rep.rows.len(), n_pairs,
+        let summary = format!("{} {} · {} {} · HIGH {} · MEDIUM {} · LOW {} · VERY LOW {}", rep.rows.len(), self.tr("avatars", "アバター"), n_pairs, self.tr("pairs", "ペア数"),
             rep.rows.iter().filter(|r| r.tier == "HIGH").count(),
             rep.rows.iter().filter(|r| r.tier == "MEDIUM").count(),
             rep.rows.iter().filter(|r| r.tier == "LOW").count(),
@@ -756,7 +764,7 @@ impl App {
             });
           });
         });
-        ui.label(egui::RichText::new("Confidence = f(pairs, sign agreement, both toggle directions, tier, drift). Δ = shown − hidden (ms). Click a column header to sort.").small().color(Color32::from_gray(140)));
+        ui.label(egui::RichText::new(self.tr("Confidence = f(pairs, sign agreement, both toggle directions, tier, drift). Δ = shown − hidden (ms). Click a column header to sort.", "信頼度 = f(ペア数、符号一致、両方向の切り替え、ティア、ドリフト)。Δ = 表示 − 非表示（ms）。列ヘッダをクリックしてソート。")).small().color(Color32::from_gray(140)));
     }
 
     fn export_results_current(&mut self) {
@@ -794,31 +802,31 @@ impl App {
     fn ui_graphs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let choices = self.session_choices();
-            egui::ComboBox::from_label("data").selected_text(choices.get(self.result_sel).cloned().unwrap_or_default())
+            egui::ComboBox::from_label(self.tr("data", "データ")).selected_text(choices.get(self.result_sel).cloned().unwrap_or_default())
                 .show_ui(ui, |ui| {
                     for (i, c) in choices.iter().enumerate() {
                         if ui.selectable_value(&mut self.result_sel, i, c.clone()).clicked() { self.refresh_selected(); }
                     }
                 });
-            if ui.button("Refresh analysis").clicked() { self.refresh_selected(); }
-            ui.label(egui::RichText::new("All graphs plot the same analysis as Results (same rows); each just re-ranks the top 10 by its own metric.").small().color(Color32::from_gray(150)));
+            if ui.button(self.tr("Refresh analysis", "分析を更新")).clicked() { self.refresh_selected(); }
+            ui.label(egui::RichText::new(self.tr("All graphs plot the same analysis as Results (same rows); each just re-ranks the top 10 by its own metric.", "すべてのグラフは結果と同じ分析を表示します。各グラフは上位 10 件を独自の指標で再ランキングします。")).small().color(Color32::from_gray(150)));
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            for (idx, name) in GRAPH_KINDS.iter().enumerate() {
-                if ui.selectable_label(self.graph_sel == idx, *name).clicked() { self.graph_sel = idx; }
+            for (idx, (en, ja)) in GRAPH_KINDS.iter().enumerate() {
+                if ui.selectable_label(self.graph_sel == idx, self.tr(en, ja)).clicked() { self.graph_sel = idx; }
             }
         });
         ui.horizontal(|ui| {
-            if ui.button("Redraw").clicked() { /* redraw happens every frame */ }
-            if ui.button("Export data CSV").clicked() {
+            if ui.button(self.tr("Redraw", "再描画")).clicked() { /* redraw happens every frame */ }
+            if ui.button(self.tr("Export data CSV", "データ CSV をエクスポート")).clicked() {
                 if let Some(rep) = self.sel_rep.clone() {
                     let rows: Vec<Vec<String>> = rep.rows.iter().map(|r| vec![r.avatar.clone(), format!("{:+.2}", r.delta("frame")), format!("{:+.2}", r.delta("gpu")), format!("{:+.2}", r.delta("cpu")), r.n_pairs.to_string(), r.confidence.to_string(), r.tier.clone()]).collect();
                     self.export_csv("graph_data.csv", &["avatar", "dframe", "dgpu", "dcpu", "pairs", "conf", "confidence"], rows);
                 }
             }
             if let Some(rep) = &self.sel_rep {
-                ui.label(egui::RichText::new(format!("{} avatars · {} pairs", rep.rows.len(), rep.rows.iter().map(|r| r.n_pairs).sum::<usize>())).small().color(Color32::from_gray(150)));
+                ui.label(egui::RichText::new(format!("{} {} · {} {}", rep.rows.len(), self.tr("avatars", "アバター"), rep.rows.iter().map(|r| r.n_pairs).sum::<usize>(), self.tr("pairs", "ペア数"))).small().color(Color32::from_gray(150)));
             }
         });
         egui::Frame::canvas(ui.style()).show(ui, |ui| {
@@ -832,19 +840,20 @@ impl App {
 
     fn ui_custom(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.tr("Custom graph", "カスタムグラフ"));
-        ui.label(egui::RichText::new("Same analysis as Results, re-ranked by the property you pick.").color(Color32::from_gray(160)));
+        ui.label(egui::RichText::new(self.tr("Same analysis as Results, re-ranked by the property you pick.", "結果と同じ分析を、選んだプロパティで再ランキングします。")).color(Color32::from_gray(160)));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Top X:");
-            ui.add(egui::Slider::new(&mut self.custom_topx, 1..=50).text("avatars"));
-            ui.label("Property:");
+            ui.label(self.tr("Top X:", "上位 X 件:"));
+            let top_unit = self.tr("avatars", "アバター"); ui.add(egui::Slider::new(&mut self.custom_topx, 1..=50).text(top_unit));
+            ui.label(self.tr("Property:", "プロパティ:"));
             for (i, (name, _)) in CUSTOM_PROPS.iter().enumerate() {
-                if ui.selectable_label(self.custom_prop == i, *name).clicked() { self.custom_prop = i; }
+                let label = match *name { "confidence" => self.tr("confidence", "信頼度"), "pairs" => self.tr("pairs", "ペア数"), "sign agreement" => self.tr("sign agreement", "符号一致"), _ => *name };
+                if ui.selectable_label(self.custom_prop == i, label).clicked() { self.custom_prop = i; }
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Graph type:");
-            for (i, name) in CUSTOM_KINDS.iter().enumerate() {
-                if ui.selectable_label(self.custom_kind == i, *name).clicked() { self.custom_kind = i; }
+            ui.label(self.tr("Graph type:", "グラフの種類:"));
+            for (i, (en, ja)) in CUSTOM_KINDS.iter().enumerate() {
+                if ui.selectable_label(self.custom_kind == i, self.tr(en, ja)).clicked() { self.custom_kind = i; }
             }
         });
         ui.add_space(4.0);
@@ -855,7 +864,7 @@ impl App {
             let painter = ui.painter_at(rect);
             let Some(rep) = self.sel_rep.clone() else {
                 painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
-                             "no data yet", egui::FontId::proportional(13.0), Color32::BLACK);
+                             if self.is_jp() { "データがありません" } else { "no data yet" }, egui::FontId::proportional(13.0), Color32::BLACK);
                 return;
             };
             let prop = CUSTOM_PROPS[self.custom_prop. min(CUSTOM_PROPS.len() - 1)].1;
@@ -964,14 +973,14 @@ impl App {
     fn draw_graph(&mut self, painter: &egui::Painter, rect: Rect, _ctx: &egui::Context) {
         let Some(rep) = self.sel_rep.clone() else {
             painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
-                         "no data yet", egui::FontId::proportional(13.0), Color32::BLACK);
+                         if self.is_jp() { "データがありません" } else { "no data yet" }, egui::FontId::proportional(13.0), Color32::BLACK);
             return;
         };
-        match GRAPH_KINDS[self.graph_sel] {
-            kind if kind.contains("GPU vs CPU") => self.draw_split_limit(painter, rect, &rep.rows, 10),
-            kind if kind.contains("worst GPU") => self.draw_bars(painter, rect, &rep.rows, "gpu", 10),
-            kind if kind.contains("worst CPU") => self.draw_bars(painter, rect, &rep.rows, "cpu", 10),
-            kind if kind.contains("largest") => self.draw_bars_max(painter, rect, &rep.rows),
+        match self.graph_sel {
+            3 => self.draw_split_limit(painter, rect, &rep.rows, 10),
+            1 => self.draw_bars(painter, rect, &rep.rows, "gpu", 10),
+            2 => self.draw_bars(painter, rect, &rep.rows, "cpu", 10),
+            0 => self.draw_bars_max(painter, rect, &rep.rows),
             _ => self.draw_bars(painter, rect, &rep.rows, "frame", 10),
         }
     }
@@ -1122,19 +1131,19 @@ impl App {
     fn ui_details(&mut self, ui: &mut egui::Ui) {
         ui.heading(self.tr("Details", "詳細"));
         ui.horizontal(|ui| {
-            ui.label("filter:");
+            ui.label(self.tr("filter:", "フィルター:"));
             ui.text_edit_singleline(&mut self.details_query);
-            if ui.button("Export details CSV").clicked() { self.export_details(); }
-            if ui.button("Export selected pairs CSV").clicked() { self.export_selected_pairs(); }
+            if ui.button(self.tr("Export details CSV", "詳細 CSV をエクスポート")).clicked() { self.export_details(); }
+            if ui.button(self.tr("Export selected pairs CSV", "選択したペア CSV をエクスポート")).clicked() { self.export_selected_pairs(); }
         });
-        let Some(rep) = self.sel_rep.as_ref() else { ui.label("no data yet"); return; };
+        let Some(rep) = self.sel_rep.clone() else { ui.label(self.tr("no data yet", "データがありません")); return; };
         let q = self.details_query.to_lowercase();
         egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
           egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.set_min_width(1100.0);
             egui::Grid::new("details").striped(true).show(ui, |ui| {
-                for h in ["avatar", "worn by", "pairs", "samples", "DQ", "direc", "Δframe", "Δgpu", "Δcpu", "agree", "conf", "confidence", "drift"] {
-                    ui.label(egui::RichText::new(h).strong().color(Color32::from_gray(170)));
+                for h in ["avatar", "worn by", "pairs", "samples", "DQ", "direc", "Δframe", "Δgpu", "Δcpu", "agree", "conf", "confidence", "drift"].iter().map(|h| match *h { "avatar" => self.tr("avatar", "アバター"), "worn by" => self.tr("worn by", "着用者"), "pairs" => self.tr("pairs", "ペア数"), "samples" => self.tr("samples", "サンプル数"), "direc" => self.tr("direc", "方向"), "agree" => self.tr("agree", "符号一致"), "conf" => self.tr("conf", "信頼度"), "confidence" => self.tr("confidence", "信頼度"), "drift" => self.tr("drift", "ドリフト"), _ => *h }).collect::<Vec<_>>().iter() {
+                    ui.label(egui::RichText::new(*h).strong().color(Color32::from_gray(170)));
                 }
                 ui.end_row();
                 for (idx, r) in rep.rows.iter().enumerate() {
@@ -1160,13 +1169,13 @@ impl App {
         });
         // selected avatar detail pane
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("selected avatar").strong());
+            ui.label(egui::RichText::new(self.tr("selected avatar", "選択したアバター")).strong());
             match self.detail_selected.and_then(|i| rep.rows.get(i)) {
                 Some(r) => {
-                    let txt = self.detail_text(rep, r);
+                    let txt = self.detail_text(&rep, r);
                     ui.monospace(&txt);
                 }
-                None => { ui.label(egui::RichText::new("pick an avatar row to see its pairs, steady states and hitches").color(Color32::from_gray(150))); }
+                None => { ui.label(egui::RichText::new(self.tr("pick an avatar row to see its pairs, steady states and hitches", "アバターの行を選んでペア・定常状態・ヒッチを確認してください")).color(Color32::from_gray(150))); }
             }
         });
     }
@@ -1268,11 +1277,11 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("analysis history").strong());
+        ui.label(egui::RichText::new(self.tr("analysis history", "分析履歴")).strong());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for l in self.debug_log.iter().rev() { ui.monospace(l); }
-                if self.debug_log.is_empty() { ui.label(egui::RichText::new("no entries yet").color(Color32::from_gray(140))); }
+                if self.debug_log.is_empty() { ui.label(egui::RichText::new(self.tr("no entries yet", "まだエントリがありません")).color(Color32::from_gray(140))); }
             });
         });
     }
@@ -1283,14 +1292,16 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new(self.tr("app behavior", "アプリの動作")).strong());
             ui.horizontal(|ui| {
-                let jp = self.is_jp();
-                if ui.radio(jp, "日本語").clicked() && !jp {
-                    self.cfg.insert("language".into(), serde_json::json!("ja"));
-                    crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
-                }
-                if ui.radio(!jp, "English").clicked() && jp {
-                    self.cfg.insert("language".into(), serde_json::json!("en"));
-                    crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+                ui.label(egui::RichText::new(self.tr("Language:", "言語:")).strong());
+                // Segmented button set: selected segment highlighted.
+                for (lang, label) in [("en", "English"), ("ja", "日本語")] {
+                    let selected = self.cfg.get("language").and_then(|v| v.as_str()) == Some(lang);
+                    let mut btn = egui::Button::new(egui::RichText::new(label).strong().color(if selected { Color32::WHITE } else { Color32::from_gray(180) }));
+                    if selected { btn = btn.fill(Color32::from_rgb(70, 130, 220)).stroke(egui::Stroke::new(2.0, Color32::from_rgb(120, 180, 255))); }
+                    if ui.add(btn).clicked() && !selected {
+                        self.cfg.insert("language".into(), serde_json::json!(lang));
+                        crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+                    }
                 }
             });
             let mut ov = self.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1318,16 +1329,16 @@ impl App {
         });
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("locations").strong());
+            ui.label(egui::RichText::new(self.tr("locations", "保存場所")).strong());
             let mut out_dir = cfg_str(&self.cfg, "out_dir").unwrap_or_default();
-            ui.horizontal(|ui| { ui.label("sessions:"); ui.text_edit_singleline(&mut out_dir); });
-            if ui.button("Save locations").clicked() {
+            ui.horizontal(|ui| { ui.label(self.tr("sessions:", "セッション:")); ui.text_edit_singleline(&mut out_dir); });
+            if ui.button(self.tr("Save locations", "保存場所を保存")).clicked() {
                 self.cfg.insert("out_dir".into(), if out_dir.is_empty() { serde_json::Value::Null } else { serde_json::json!(out_dir) });
                 crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
             }
             let mut log_dir = cfg_str(&self.cfg, "log_dir").unwrap_or_default();
-            ui.horizontal(|ui| { ui.label("log dir:  "); ui.text_edit_singleline(&mut log_dir); });
-            if ui.button("Save log dir").clicked() {
+            ui.horizontal(|ui| { ui.label(self.tr("log dir:  ", "ログフォルダ:")); ui.text_edit_singleline(&mut log_dir); });
+            if ui.button(self.tr("Save log dir", "ログフォルダを保存")).clicked() {
                 self.cfg.insert("log_dir".into(), if log_dir.is_empty() { serde_json::Value::Null } else { serde_json::json!(log_dir) });
                 crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
             }
