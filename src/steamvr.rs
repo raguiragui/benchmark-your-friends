@@ -51,7 +51,7 @@ pub fn vrmanifest_data_at(install_dir: &std::path::Path) -> serde_json::Value {
 
 fn read_json(path: &std::path::Path) -> serde_json::Value {
     std::fs::read_to_string(path).ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{feff}').trim()).ok())
         .unwrap_or(serde_json::json!({}))
 }
 
