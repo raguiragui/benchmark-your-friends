@@ -1271,7 +1271,7 @@ impl App {
                 if ui.button("Install...").clicked() {
                     self.status_msg = crate::steamvr::install_all(None, true, true, true, None).join(" | ");
                 }
-                if ui.button("Uninstall...").clicked() { crate::steamvr::uninstall_all(None, false); }
+                if ui.button("Uninstall...").clicked() { self.status_msg = crate::steamvr::uninstall_all(None, false).join(" | "); }
             });
             ui.label(egui::RichText::new("Install registers the app with SteamVR (autostart); Uninstall removes it.").small().color(Color32::from_gray(150)));
         });

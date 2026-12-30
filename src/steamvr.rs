@@ -162,7 +162,9 @@ pub fn uninstall_all(steam_dir: Option<&PathBuf>, purge: bool) -> Vec<String> {
 
 pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, remove_exe: bool, install_dir: &std::path::Path) -> Vec<String> {
     let mut lines = Vec::new();
-    if stop_running_processes(install_dir) { lines.push("stopped background runner".into()); }
+    // Only stop other instances when removing the exe itself, so a GUI
+    // Uninstall... does not kill the window it was clicked from.
+    if remove_exe && stop_running_processes(install_dir) { lines.push("stopped background runner".into()); }
     if let Some(sd) = steam_dir.cloned().or_else(find_steam_dir) {
         if unregister_steamvr_app_at(Some(&sd), install_dir) {
             lines.push("SteamVR registration removed (autolaunch off)".into());
@@ -214,16 +216,51 @@ fn run_program(program: &str, args: &[&str]) -> Option<bool> {
     Some(out.status.success())
 }
 
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
 pub fn stop_running_processes(install_dir: &std::path::Path) -> bool {
     #[cfg(target_os = "windows")]
     {
+        #[repr(C)]
+        struct Entry { inner: [u8; 8], pid: u32, _rest: [u8; 24], exe: [u16; 260] }
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+            fn Process32FirstW(snap: isize, entry: *mut Entry) -> i32;
+            fn Process32NextW(snap: isize, entry: *mut Entry) -> i32;
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn QueryFullProcessImageNameW(h: isize, drive: u32, buf: *mut u16, len: *mut u32) -> i32;
+            fn TerminateProcess(h: isize, code: u32) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+        }
         let name = exe_file_name();
-        // Only kill instances whose exe is in our install dir (avoid killing
-        // a dev build elsewhere).
-        let ps = format!(
-            "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq '{name}' -and $_.ExecutablePath -like '{dir}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}",
-            name = name, dir = install_dir.display());
-        run_program("powershell.exe", &["-NoProfile", "-Command", &ps]).unwrap_or(false)
+        let dir_prefix = format!("{}\x5c", install_dir.display());
+        let snap = unsafe { CreateToolhelp32Snapshot(0x2, 0) };
+        if snap == -1 { return false; }
+        let mut e = Entry { inner: [0; 8], pid: 0, _rest: [0; 24], exe: [0; 260] };
+        let mut first = true;
+        let mut killed = false;
+        loop {
+            let ok = if first { unsafe { Process32FirstW(snap, &mut e) } } else { unsafe { Process32NextW(snap, &mut e) } };
+            first = false;
+            if ok == 0 { break; }
+            let end = e.exe.iter().position(|&c| c == 0).unwrap_or(e.exe.len());
+            if String::from_utf16_lossy(&e.exe[..end]).eq_ignore_ascii_case(name) && e.pid != std::process::id() {
+                let h = unsafe { OpenProcess(0x0001 | 0x0010, 0, e.pid) };
+                if h != 0 && h != -1 {
+                    let mut buf = vec![0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0 {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]);
+                        if path.to_lowercase().starts_with(&dir_prefix.to_lowercase()) {
+                            if unsafe { TerminateProcess(h, 0) } != 0 { killed = true; }
+                        }
+                    }
+                    unsafe { CloseHandle(h) };
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        killed
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -264,6 +301,59 @@ fn shortcut_paths() -> Vec<PathBuf> {
     { Vec::new() }
 }
 
+#[cfg(target_os = "windows")]
+fn make_shortcut_win(target: &std::path::Path, exe: &str, work_dir: &str) -> bool {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, flags: u32) -> i32;
+        fn CoCreateInstance(clsid: *const u8, outer: *mut core::ffi::c_void, ctx: u32, iid: *const u8, out: *mut *mut core::ffi::c_void) -> i32;
+        fn CoUninitialize();
+    }
+    type FnSetPath = unsafe extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32;
+    type FnSetWorkDir = unsafe extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32;
+    type FnSave = unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, i32) -> i32;
+    type FnRelease = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+    // CLSID_ShellLink {00021401-0000-0000-C000-000000000046},
+    // IID_IShellLinkW {000214F9-0000-0000-C000-000000000046}
+    let clsid: [u8; 16] = [0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00];
+    let iid: [u8; 16] = [0xF9, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00];
+    let init = unsafe { CoInitializeEx(core::ptr::null_mut(), 0x2) };
+    let mut link: *mut core::ffi::c_void = core::ptr::null_mut();
+    let ok = unsafe { CoCreateInstance(clsid.as_ptr(), core::ptr::null_mut(), 1, iid.as_ptr(), &mut link) } == 0 && !link.is_null();
+    if !ok { if init >= 0 { unsafe { CoUninitialize() }; } return false; }
+    let vt = link as *const *const core::ffi::c_void;
+    let slot = |i: usize| -> *const core::ffi::c_void { unsafe { *vt.add(i) } };
+    let set_path: FnSetPath = unsafe { core::mem::transmute(slot(17)) };
+    let set_work: FnSetWorkDir = unsafe { core::mem::transmute(slot(9)) };
+    let save: FnSave = unsafe { core::mem::transmute(slot(18)) }; // IPersistFile::Save (after Query/Add/Release/GetClassID/IsDirty/Load -- see note)
+    let release: FnRelease = unsafe { core::mem::transmute(slot(2)) };
+    let exe_w = wide(exe); let work_w = wide(work_dir); let target_w = wide(&target.display().to_string());
+    let r1 = unsafe { set_path(link, exe_w.as_ptr()) };
+    let r2 = unsafe { set_work(link, work_w.as_ptr()) };
+    // IPersistFile vtable is separate; query it via QueryInterface.
+    type FnQI = unsafe extern "system" fn(*mut core::ffi::c_void, *const u8, *mut *mut core::ffi::c_void) -> i32;
+    let qi: FnQI = unsafe { core::mem::transmute(slot(0)) };
+        let r3 = if r1 == 0 && r2 == 0 {
+        // Save through IShellLinkW vtable slot 18 is wrong; use IPersistFile
+        // obtained via QueryInterface with IID_IPersistFile.
+        let iid_persist: [u8; 16] = [0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00];
+        let mut persist: *mut core::ffi::c_void = core::ptr::null_mut();
+        let q = unsafe { qi(link, iid_persist.as_ptr(), &mut persist) };
+        if q != 0 || persist.is_null() { -1 } else {
+            let pvt = persist as *const *const core::ffi::c_void;
+            let save_fn: FnSave = unsafe { core::mem::transmute(*pvt.add(5)) };
+            let res = unsafe { save_fn(persist, target_w.as_ptr(), 1) };
+            let rel_p: FnRelease = unsafe { core::mem::transmute(*pvt.add(2)) };
+            unsafe { rel_p(persist) };
+            res
+        }
+    } else { -1 };
+    let _ = save;
+    unsafe { release(link) };
+    if init >= 0 { unsafe { CoUninitialize() }; }
+    r3 == 0
+}
+
 pub fn make_shortcuts(install_dir: &std::path::Path) -> Vec<String> {
     let mut lines = Vec::new();
     #[cfg(target_os = "windows")]
@@ -271,10 +361,7 @@ pub fn make_shortcuts(install_dir: &std::path::Path) -> Vec<String> {
         let exe = install_dir.join(exe_file_name()).display().to_string();
         for p in shortcut_paths() {
             if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
-            let ps = format!(
-                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{p}'); $s.TargetPath='{exe}'; $s.WorkingDirectory='{dir}'; $s.Save()",
-                p = p.display(), exe = exe, dir = install_dir.display());
-            if run_program("powershell.exe", &["-NoProfile", "-Command", &ps]).unwrap_or(false) {
+            if make_shortcut_win(&p, &exe, &install_dir.display().to_string()) {
                 lines.push(format!("shortcut: {}", p.display()));
             }
         }
@@ -315,19 +402,63 @@ pub fn delete_scheduled_task() -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn reg_set_strings(key_path: &str, pairs: &[(&str, String)]) -> bool {
+    // UNINSTALL_KEY is HKEY_CURRENT_USER\Software\...\BenchmarkYourFriends
+    let (root, sub) = match key_path.split_once('\\') {
+        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_CURRENT_USER") => (0x80000001isize, rest),
+        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") => (0x80000002isize, rest),
+        _ => return false,
+    };
+    extern "system" {
+        fn RegCreateKeyExW(root: isize, sub: *const u16, reserved: u32, cls: *const u16, opts: u32, sam: u32, out: *mut isize, disp: *mut u32) -> i32;
+        fn RegSetValueExW(key: isize, name: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32;
+        fn RegDeleteTreeW(key: isize, sub: *const u16) -> i32;
+        fn RegCloseKey(key: isize) -> i32;
+    }
+    let mut hk: isize = 0;
+    if unsafe { RegCreateKeyExW(root, wide(sub).as_ptr(), 0, core::ptr::null(), 0, 0x20019, &mut hk, core::ptr::null_mut()) } != 0 { return false; }
+    let ok = pairs.iter().all(|(k, v)| {
+        let data = v.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+        (unsafe { RegSetValueExW(hk, wide(k).as_ptr(), 0, 1, data.as_ptr() as *const u8, (data.len() * 2) as u32) }) == 0
+    });
+    unsafe { RegCloseKey(hk) };
+    ok
+}
+
+#[cfg(target_os = "windows")]
+fn reg_delete_tree(key_path: &str) -> bool {
+    extern "system" {
+        fn RegOpenKeyExW(root: isize, sub: *const u16, opts: u32, sam: u32, out: *mut isize) -> i32;
+        fn RegDeleteTreeW(key: isize, sub: *const u16) -> i32;
+        fn RegCloseKey(key: isize) -> i32;
+    }
+    let (root, sub) = match key_path.split_once('\\') {
+        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_CURRENT_USER") => (0x80000001isize, rest),
+        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") => (0x80000002isize, rest),
+        _ => return false,
+    };
+    let mut hk: isize = 0;
+    if unsafe { RegOpenKeyExW(root, wide(sub).as_ptr(), 0, 0x20019, &mut hk) } != 0 { return false; }
+    let first = sub.split('\\').next().unwrap_or("");
+    let ok = unsafe { RegDeleteTreeW(hk, wide(first).as_ptr()) } == 0;
+    unsafe { RegCloseKey(hk) };
+    ok
+}
+
 pub fn add_uninstall_reg(install_dir: &std::path::Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         let exe = install_dir.join(exe_file_name()).display().to_string();
-        let pairs = [
-            ("DisplayName", "Benchmark Your Friends"),
-            ("Publisher", "raguiragui"),
-            ("DisplayIcon", &exe),
-            ("InstallLocation", &install_dir.display().to_string()),
-            ("UninstallString", &format!("\"{exe}\" uninstall --yes")),
-            ("QuietUninstallString", &format!("\"{exe}\" uninstall --yes --purge")),
+        let pairs: Vec<(&str, String)> = vec![
+            ("DisplayName", "Benchmark Your Friends".into()),
+            ("Publisher", "raguiragui".into()),
+            ("DisplayIcon", exe.clone()),
+            ("InstallLocation", install_dir.display().to_string()),
+            ("UninstallString", format!("\"{exe}\" uninstall --yes")),
+            ("QuietUninstallString", format!("\"{exe}\" uninstall --yes --purge")),
         ];
-        pairs.iter().all(|(k, v)| run_program("reg", &["add", UNINSTALL_KEY, "/v", k, "/t", "REG_SZ", "/d", v, "/f"]).unwrap_or(false))
+        reg_set_strings(UNINSTALL_KEY, &pairs)
     }
     #[cfg(not(target_os = "windows"))]
     { let _ = install_dir; false }
@@ -335,7 +466,7 @@ pub fn add_uninstall_reg(install_dir: &std::path::Path) -> bool {
 
 pub fn remove_uninstall_reg() -> bool {
     #[cfg(target_os = "windows")]
-    { run_program("reg", &["delete", UNINSTALL_KEY, "/f"]).unwrap_or(false) }
+    { reg_delete_tree(UNINSTALL_KEY) }
     #[cfg(not(target_os = "windows"))]
     { false }
 }
