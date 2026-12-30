@@ -151,6 +151,13 @@ fn load_unicode_font(ctx: &egui::Context) {
         ("C:/Windows/Fonts/segoeui.ttf", "segoeui"),
         ("C:/Windows/Fonts/seguisym.ttf", "seguisym"),
         ("C:/Windows/Fonts/seguiemj.ttf", "seguiemj"),
+        // CJK names (Japanese kana/kanji, halfwidth katakana): Segoe UI has
+        // none of these; Yu Gothic / Meiryo do (first face, index 0).
+        (r"C:\Windows\Fonts\YuGothR.ttc", "yugoth"),
+        (r"C:\Windows\Fonts\msjh.ttc", "meiryo"),
+        ("C:/Windows/Fonts/YuGothR.ttc", "yugoth"),
+        ("C:/Windows/Fonts/msjh.ttc", "meiryo"),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", "notocjk"),
         ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "dejavu"),
         ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "liberation"),
         ("/usr/share/fonts/truetype/freefont/FreeSans.ttf", "freesans"),
