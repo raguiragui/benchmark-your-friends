@@ -16,6 +16,10 @@ _Passive mode_ - Data is also collected from people joining and leaving instance
 
 There's also some graphing tools and stuff but it's fairly self explanatory. 
 
+## How good is this data these are large numbers
+
+I do not actually know. Take the exact numbers with a grain of salt and treat them more like a way to find the heaviest avatars more than getting an objective number out of them. 
+
 ## Linux support
 
 Submit a pull request I didn't have time sorry, there's code at least so basically it's all UI stuff if you want a linux port.
