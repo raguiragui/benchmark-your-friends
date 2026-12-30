@@ -141,22 +141,33 @@ fn prop_err(r: &crate::analysis::Row, prop: &str) -> f64 {
 fn load_unicode_font(ctx: &egui::Context) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    // Load *all* available system fonts (not just the first): Segoe UI
+    // alone lacks ⚙/✎/◈, which live in Segoe UI Symbol; emoji/symbols
+    // need seguiemj. egui falls through the family list per glyph.
     let candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        (r"C:\Windows\Fonts\segoeui.ttf", "segoeui"),
+        (r"C:\Windows\Fonts\seguisym.ttf", "seguisym"),
+        (r"C:\Windows\Fonts\seguiemj.ttf", "seguiemj"),
+        ("C:/Windows/Fonts/segoeui.ttf", "segoeui"),
+        ("C:/Windows/Fonts/seguisym.ttf", "seguisym"),
+        ("C:/Windows/Fonts/seguiemj.ttf", "seguiemj"),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "dejavu"),
+        ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "liberation"),
+        ("/usr/share/fonts/truetype/freefont/FreeSans.ttf", "freesans"),
     ];
-    for path in candidates {
+    let mut defs = egui::FontDefinitions::default();
+    let mut loaded = false;
+    for (path, name) in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut defs = egui::FontDefinitions::default();
-            defs.font_data.insert("unicode_fallback".into(), egui::FontData::from_owned(bytes));
-            defs.families.entry(egui::FontFamily::Proportional).or_default().push("unicode_fallback".into());
-            defs.families.entry(egui::FontFamily::Monospace).or_default().push("unicode_fallback".into());
-            ctx.set_fonts(defs);
-            return;
+            let key = format!("unicode_{name}");
+            if defs.font_data.contains_key(&key) { continue; }
+            defs.font_data.insert(key.clone(), egui::FontData::from_owned(bytes));
+            defs.families.entry(egui::FontFamily::Proportional).or_default().push(key.clone());
+            defs.families.entry(egui::FontFamily::Monospace).or_default().push(key);
+            loaded = true;
         }
     }
+    if loaded { ctx.set_fonts(defs); }
 }
 
 fn apply_theme(ctx: &egui::Context) {
