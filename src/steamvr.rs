@@ -195,39 +195,6 @@ pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, remove_exe: bo
     remove_shortcuts();
     if delete_scheduled_task() { lines.push("removed scheduled task".into()); }
     if remove_uninstall_reg() { lines.push("removed Add/Remove Programs entry".into()); }
-    // Legacy pre-rename install (vrc_impact / "VRC Impact"): clean so a
-    // second, differently-named registration does not survive uninstall.
-    if let Ok(u) = std::env::var("USERPROFILE") {
-        let legacy = PathBuf::from(&u).join("vrc-impact");
-        let lm = legacy.join("vrc_impact.vrmanifest");
-        if lm.exists() { let _ = std::fs::remove_file(&lm); lines.push("removed legacy vrc_impact.vrmanifest".into()); }
-        if let Some(sd) = steam_dir.clone().or_else(find_steam_dir) {
-            let appconfig = sd.join("config").join("appconfig.json");
-            if appconfig.exists() {
-                let mut data = read_json(&appconfig);
-                if let Some(arr) = data["manifest_paths"].as_array_mut() {
-                    let before = arr.len();
-                    arr.retain(|v| v.as_str().map(|s| !s.contains("vrc-impact")).unwrap_or(true));
-                    if arr.len() != before { let _ = std::fs::write(&appconfig, serde_json::to_string_pretty(&data).unwrap()); }
-                }
-            }
-            for key in ["vrc_impact", "vrc_impact_overlay"] {
-                let cfg_file = sd.join("config").join("vrappconfig").join(format!("{key}.vrappconfig"));
-                if cfg_file.exists() { let _ = std::fs::remove_file(&cfg_file); lines.push(format!("removed legacy {key}.vrappconfig")); }
-            }
-        }
-        let _ = std::fs::remove_file(PathBuf::from(&u).join("Desktop").join("VRC Impact.lnk"));
-        if let Ok(a) = std::env::var("APPDATA") {
-            let _ = std::fs::remove_file(PathBuf::from(&a).join(r"Microsoft\Windows\Start Menu\Programs\VRC Impact.lnk"));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if run_program("schtasks", &["/Delete", "/TN", "VRC Impact", "/F"]).unwrap_or(false) { lines.push("removed legacy 'VRC Impact' task".into()); }
-            // Legacy registry key lives under a different subkey than UNINSTALL_KEY.
-            reg_delete_tree(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\VRCImpact");
-        }
-        let _ = legacy;
-    }
     if purge {
         let cfg = install_dir.join("config.json");
         if cfg.exists() { let _ = std::fs::remove_file(&cfg); lines.push("removed config.json".into()); }
