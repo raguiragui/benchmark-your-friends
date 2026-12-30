@@ -153,16 +153,21 @@ pub fn steamvr_app_autolaunch(steam_dir: Option<&PathBuf>) -> Option<bool> {
 pub const TASK_NAME: &str = "Benchmark Your Friends";
 pub const UNINSTALL_KEY: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\BenchmarkYourFriends";
 
-pub fn canonical_install_dir() -> PathBuf {
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|u| PathBuf::from(u).join("benchmark-your-friends"))
-        .filter(|d| d.join(exe_file_name()).exists() || d.join("sessions").is_dir())
-        .unwrap_or_else(app_dir)
+/// The one place the install dir is resolved: an explicit target, else
+/// %USERPROFILE%\benchmark-your-friends, else the exe's own dir.
+/// Installer and uninstaller both go through this so they target the
+/// same files.
+pub fn resolve_install_dir(target: Option<&std::path::Path>) -> PathBuf {
+    match target {
+        Some(t) => t.to_path_buf(),
+        None => std::env::var("USERPROFILE")
+            .map(|u| PathBuf::from(u).join("benchmark-your-friends"))
+            .unwrap_or_else(|_| app_dir()),
+    }
 }
 
 pub fn uninstall_all(steam_dir: Option<&PathBuf>, purge: bool) -> Vec<String> {
-    uninstall_all_ex(steam_dir, purge, false, &canonical_install_dir())
+    uninstall_all_ex(steam_dir, purge, false, &resolve_install_dir(None))
 }
 
 pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, remove_exe: bool, install_dir: &std::path::Path) -> Vec<String> {
@@ -181,19 +186,18 @@ pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, remove_exe: bo
                 lines.push(format!("removed {}", cfg_file.file_name().unwrap().to_string_lossy()));
             }
         }
+        // Backup register_steamvr_app_at makes before rewriting appconfig.
+        let bak = sd.join("config").join("benchmark_your_friends_appconfig.bak");
+        if bak.exists() { let _ = std::fs::remove_file(&bak); lines.push("removed benchmark_your_friends_appconfig.bak".into()); }
     }
     let manifest = install_dir.join("benchmark_your_friends.vrmanifest");
     if manifest.exists() {
         let _ = std::fs::remove_file(&manifest);
         lines.push("removed benchmark_your_friends.vrmanifest".into());
     }
-    if let Some(p) = startup_link_path() {
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
-            lines.push(format!("removed startup entry ({})", p.file_name().unwrap().to_string_lossy()));
-        }
-    }
     remove_shortcuts();
+    // delete_scheduled_task covers the autostart entry on both platforms
+    // (schtasks on Windows, the .desktop file on Linux).
     if delete_scheduled_task() { lines.push("removed scheduled task".into()); }
     if remove_uninstall_reg() { lines.push("removed Add/Remove Programs entry".into()); }
     if purge {
@@ -481,12 +485,7 @@ pub fn remove_uninstall_reg() -> bool {
 pub fn install_all(steam_dir: Option<&PathBuf>, autolaunch: bool, gui_autostart: bool,
                    shortcuts: bool, target: Option<&std::path::Path>) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    // Resolve install dir: copy exe there if invoked from elsewhere.
-    let install_dir: PathBuf = match target {
-        Some(t) => t.to_path_buf(),
-        None => std::env::var("USERPROFILE").map(|u| PathBuf::from(u).join("benchmark-your-friends"))
-            .unwrap_or_else(|_| app_dir()),
-    };
+    let install_dir = resolve_install_dir(target);
     let _ = std::fs::create_dir_all(&install_dir);
     let dest = install_dir.join(exe_file_name());
     if let Ok(src) = std::env::current_exe() {
@@ -560,7 +559,8 @@ pub fn cmd_uninstall(cli: Cli) -> i32 {
         _ => return 2,
     };
     let _ = no_stop;
-    let mut lines = uninstall_all_ex(steam_dir.as_ref(), purge, remove_exe, &app_dir());
+    let install_dir = resolve_install_dir(None);
+    let mut lines = uninstall_all_ex(steam_dir.as_ref(), purge, remove_exe, &install_dir);
     if !purge && !yes {
         use std::io::Write;
         print!("Remove sessions/ data too? [y/N] ");
@@ -568,7 +568,7 @@ pub fn cmd_uninstall(cli: Cli) -> i32 {
         let mut ans = String::new();
         let _ = std::io::stdin().read_line(&mut ans);
         if ["y", "yes"].contains(&ans.trim().to_lowercase().as_str()) {
-            let _ = std::fs::remove_dir_all(app_dir().join("sessions"));
+            let _ = std::fs::remove_dir_all(install_dir.join("sessions"));
             lines.push("removed sessions/".into());
         } else {
             lines.push("kept sessions/ and config.json".into());
