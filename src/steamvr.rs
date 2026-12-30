@@ -97,7 +97,10 @@ pub fn register_steamvr_app_at(steam_dir: Option<&PathBuf>, autolaunch: bool, in
     let mp = manifest.to_string_lossy().into_owned();
     if !paths.contains(&mp) { paths.push(mp); }
     data["manifest_paths"] = serde_json::to_value(paths).unwrap();
-    let _ = std::fs::copy(&appconfig, cfg_dir.join("benchmark_your_friends_appconfig.bak"));
+    // Keep the original only: overwriting it on every install loses the
+    // pre-install state after the second click.
+    let bak = cfg_dir.join("benchmark_your_friends_appconfig.bak");
+    if !bak.exists() { let _ = std::fs::copy(&appconfig, &bak); }
     std::fs::write(&appconfig, serde_json::to_string_pretty(&data).unwrap()).map_err(|e| e.to_string())?;
     for key in [APP_KEY, OVERLAY_KEY] {
         let cfg_file = cfg_dir.join("vrappconfig").join(format!("{key}.vrappconfig"));
