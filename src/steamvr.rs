@@ -155,6 +155,7 @@ pub const UNINSTALL_KEY: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\C
 
 pub fn canonical_install_dir() -> PathBuf {
     std::env::var("USERPROFILE")
+        .ok()
         .map(|u| PathBuf::from(u).join("benchmark-your-friends"))
         .filter(|d| d.join(exe_file_name()).exists() || d.join("sessions").is_dir())
         .unwrap_or_else(app_dir)
