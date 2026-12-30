@@ -4,8 +4,6 @@ use crate::{Cli, Cmd};
 use crate::openvr::steam_install_path;
 
 pub const APP_KEY: &str = "benchmark_your_friends";
-pub const OVERLAY_KEY: &str = "benchmark_your_friends_overlay";
-pub const OVERLAY_PORT: u16 = 8117;
 
 pub fn app_dir() -> PathBuf {
     std::env::current_exe().ok()
@@ -23,11 +21,11 @@ pub fn find_steam_dir() -> Option<PathBuf> {
     })
 }
 
-pub fn vrmanifest_data(port: u16) -> serde_json::Value {
-    vrmanifest_data_at(port, &app_dir(), true)
+pub fn vrmanifest_data() -> serde_json::Value {
+    vrmanifest_data_at(&app_dir())
 }
 
-pub fn vrmanifest_data_at(port: u16, install_dir: &std::path::Path, include_overlay: bool) -> serde_json::Value {
+pub fn vrmanifest_data_at(install_dir: &std::path::Path) -> serde_json::Value {
     // Point at the install dir, not current_exe: clicking Install in a
     // copy in Downloads used to register a manifest pointing at Downloads.
     let binary = install_dir.join(exe_file_name());
@@ -46,19 +44,6 @@ pub fn vrmanifest_data_at(port: u16, install_dir: &std::path::Path, include_over
                         "description": "VRChat avatar show/hide x SteamVR frametime recorder (background)."
                     }
                 }
-            },
-            {
-                "app_key": OVERLAY_KEY,
-                "launch_type": "url",
-                "url": format!("http://127.0.0.1:{port}"),
-                "strings": {
-                    "en_us": {
-                        "name": "Benchmark Your Friends",
-                        "description": "Live recording status, worst performers and event feed."
-                    }
-                },
-                "is_dashboard_overlay": true,
-                "is_webrender_overlay": true
             }
         ]
     })
@@ -80,14 +65,7 @@ pub fn register_steamvr_app_at(steam_dir: Option<&PathBuf>, autolaunch: bool, in
     let cfg_dir = steam_dir.join("config");
     std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
     let manifest = install_dir.join("benchmark_your_friends.vrmanifest");
-    // Only register the localhost overlay tile when the overlay is actually
-    // enabled in config, and use the configured port. Otherwise SteamVR
-    // loads http://127.0.0.1:<port> (in a desktop browser) at startup
-    // even though nothing is listening.
-    let cfg = crate::io::load_config(Some(&install_dir.join("config.json")));
-    let overlay_enabled = cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-    let port = cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(OVERLAY_PORT as u64) as u16;
-    std::fs::write(&manifest, serde_json::to_string_pretty(&vrmanifest_data_at(port, install_dir, overlay_enabled)).unwrap())
+    std::fs::write(&manifest, serde_json::to_string_pretty(&vrmanifest_data_at(install_dir)).unwrap())
         .map_err(|e| e.to_string())?;
     let appconfig = cfg_dir.join("appconfig.json");
     let mut data = read_json(&appconfig);
@@ -102,13 +80,11 @@ pub fn register_steamvr_app_at(steam_dir: Option<&PathBuf>, autolaunch: bool, in
     let bak = cfg_dir.join("benchmark_your_friends_appconfig.bak");
     if !bak.exists() { let _ = std::fs::copy(&appconfig, &bak); }
     std::fs::write(&appconfig, serde_json::to_string_pretty(&data).unwrap()).map_err(|e| e.to_string())?;
-    for key in [APP_KEY, OVERLAY_KEY] {
-        let cfg_file = cfg_dir.join("vrappconfig").join(format!("{key}.vrappconfig"));
+    {
+        let cfg_file = cfg_dir.join("vrappconfig").join(format!("{APP_KEY}.vrappconfig"));
         std::fs::create_dir_all(cfg_file.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut d = read_json(&cfg_file);
-        // Only the binary app autostarts; the URL overlay must not, or
-        // SteamVR opens it in the desktop browser at startup.
-        d["autolaunch"] = serde_json::json!(autolaunch && key == APP_KEY);
+        d["autolaunch"] = serde_json::json!(autolaunch);
         if d.get("last_launch_time").is_none() {
             d["last_launch_time"] = serde_json::json!("0");
         }
@@ -135,7 +111,7 @@ pub fn unregister_steamvr_app_at(steam_dir: Option<&PathBuf>, install_dir: &std:
             }
         }
     }
-    for key in [APP_KEY, OVERLAY_KEY] {
+    for key in [APP_KEY] {
         let cfg_file = steam_dir.join("config").join("vrappconfig").join(format!("{key}.vrappconfig"));
         if cfg_file.exists() {
             let mut d = read_json(&cfg_file);
@@ -178,13 +154,15 @@ pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, install_dir: &std::path::Pa
         if unregister_steamvr_app_at(Some(&sd), install_dir) {
             lines.push("SteamVR registration removed (autolaunch off)".into());
         }
-        for key in [APP_KEY, OVERLAY_KEY] {
+        for key in [APP_KEY] {
             let cfg_file = sd.join("config").join("vrappconfig").join(format!("{key}.vrappconfig"));
             if cfg_file.exists() {
                 let _ = std::fs::remove_file(&cfg_file);
                 lines.push(format!("removed {}", cfg_file.file_name().unwrap().to_string_lossy()));
             }
         }
+        let old_overlay = sd.join("config").join("vrappconfig").join("benchmark_your_friends_overlay.vrappconfig");
+        if old_overlay.exists() { let _ = std::fs::remove_file(&old_overlay); lines.push("removed benchmark_your_friends_overlay.vrappconfig".into()); }
         // Backup register_steamvr_app_at makes before rewriting appconfig.
         let bak = sd.join("config").join("benchmark_your_friends_appconfig.bak");
         if bak.exists() { let _ = std::fs::remove_file(&bak); lines.push("removed benchmark_your_friends_appconfig.bak".into()); }
