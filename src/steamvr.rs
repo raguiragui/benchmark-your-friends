@@ -24,10 +24,10 @@ pub fn find_steam_dir() -> Option<PathBuf> {
 }
 
 pub fn vrmanifest_data(port: u16) -> serde_json::Value {
-    vrmanifest_data_at(port, &app_dir())
+    vrmanifest_data_at(port, &app_dir(), true)
 }
 
-pub fn vrmanifest_data_at(port: u16, install_dir: &std::path::Path) -> serde_json::Value {
+pub fn vrmanifest_data_at(port: u16, install_dir: &std::path::Path, include_overlay: bool) -> serde_json::Value {
     let exe = std::env::current_exe().unwrap_or_default();
     let binary = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
         exe
@@ -83,7 +83,14 @@ pub fn register_steamvr_app_at(steam_dir: Option<&PathBuf>, autolaunch: bool, in
     let cfg_dir = steam_dir.join("config");
     std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
     let manifest = install_dir.join("benchmark_your_friends.vrmanifest");
-    std::fs::write(&manifest, serde_json::to_string_pretty(&vrmanifest_data_at(OVERLAY_PORT, install_dir)).unwrap())
+    // Only register the localhost overlay tile when the overlay is actually
+    // enabled in config, and use the configured port. Otherwise SteamVR
+    // loads http://127.0.0.1:<port> (in a desktop browser) at startup
+    // even though nothing is listening.
+    let cfg = crate::io::load_config(Some(&install_dir.join("config.json")));
+    let overlay_enabled = cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let port = cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(OVERLAY_PORT as u64) as u16;
+    std::fs::write(&manifest, serde_json::to_string_pretty(&vrmanifest_data_at(port, install_dir, overlay_enabled)).unwrap())
         .map_err(|e| e.to_string())?;
     let appconfig = cfg_dir.join("appconfig.json");
     let mut data = read_json(&appconfig);
@@ -99,7 +106,9 @@ pub fn register_steamvr_app_at(steam_dir: Option<&PathBuf>, autolaunch: bool, in
         let cfg_file = cfg_dir.join("vrappconfig").join(format!("{key}.vrappconfig"));
         std::fs::create_dir_all(cfg_file.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut d = read_json(&cfg_file);
-        d["autolaunch"] = serde_json::json!(autolaunch);
+        // Only the binary app autostarts; the URL overlay must not, or
+        // SteamVR opens it in the desktop browser at startup.
+        d["autolaunch"] = serde_json::json!(autolaunch && key == APP_KEY);
         if d.get("last_launch_time").is_none() {
             d["last_launch_time"] = serde_json::json!("0");
         }

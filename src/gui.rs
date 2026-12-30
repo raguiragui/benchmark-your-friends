@@ -1260,6 +1260,12 @@ impl App {
                     let port = self.cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(8117) as u16;
                     let _ = overlay::start_overlay_server(self.overlay_state.clone(), port);
                 }
+                // Refresh the SteamVR manifest so the localhost tile only
+                // exists while the overlay is enabled.
+                let install_dir = std::env::var("USERPROFILE")
+                    .map(|u| PathBuf::from(u).join("benchmark-your-friends"))
+                    .unwrap_or_else(|_| crate::steamvr::app_dir());
+                let _ = crate::steamvr::register_steamvr_app_at(None, true, &install_dir);
             }
             ui.horizontal(|ui| {
                 if ui.button("Install...").clicked() {

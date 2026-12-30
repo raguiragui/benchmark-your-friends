@@ -456,6 +456,15 @@ pub fn cmd_run(cli: Cli) -> i32 {
         _ => return 2,
     };
     let _ = quiet;
+    // Serve the in-headset overlay only when enabled in config, so the
+    // SteamVR dashboard tile always has a server to talk to.
+    {
+        let cfg = crate::io::load_config(None);
+        if cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let port = cfg.get("overlay_port").and_then(|v| v.as_u64()).unwrap_or(8117) as u16;
+            let _ = crate::overlay::start_overlay_server(std::sync::Arc::new(std::sync::Mutex::new(crate::overlay::OverlayState::new())), port);
+        }
+    }
     loop {
         let out_dir = session_base().join(chrono_like_ts());
         let mut rec = Recorder::new(out_dir, log_dir.clone(), poll, no_openvr, None);
