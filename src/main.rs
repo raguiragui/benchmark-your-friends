@@ -143,8 +143,6 @@ enum Cmd {
     Uninstall {
         #[arg(long)]
         steam_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
-        purge: bool,
         #[arg(long, short = 'y', default_value_t = false)]
         yes: bool,
         #[arg(long, default_value_t = false)]

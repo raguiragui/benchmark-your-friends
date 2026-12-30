@@ -163,11 +163,11 @@ pub fn resolve_install_dir(target: Option<&std::path::Path>) -> PathBuf {
     }
 }
 
-pub fn uninstall_all(steam_dir: Option<&PathBuf>, purge: bool) -> Vec<String> {
-    uninstall_all_ex(steam_dir, purge, &resolve_install_dir(None))
+pub fn uninstall_all(steam_dir: Option<&PathBuf>) -> Vec<String> {
+    uninstall_all_ex(steam_dir, &resolve_install_dir(None))
 }
 
-pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, install_dir: &std::path::Path) -> Vec<String> {
+pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, install_dir: &std::path::Path) -> Vec<String> {
     let mut lines = Vec::new();
     // Stop other instances; skip this one (GUI Uninstall may run from it).
     if stop_running_processes(install_dir) { lines.push("stopped background runner".into()); }
@@ -191,18 +191,34 @@ pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, install_dir: &
         let _ = std::fs::remove_file(&manifest);
         lines.push("removed benchmark_your_friends.vrmanifest".into());
     }
-    if purge {
-        let cfg = install_dir.join("config.json");
-        if cfg.exists() { let _ = std::fs::remove_file(&cfg); lines.push("removed config.json".into()); }
-        let sessions = install_dir.join("sessions");
-        if sessions.is_dir() { let _ = std::fs::remove_dir_all(&sessions); lines.push("removed sessions/".into()); }
-    }
+    lines.push(format!("kept user data: sessions/ and analysis_cache.json in {}", install_dir.display()));
     // Remove the copied exe (self-delete: it may be the running one).
     let exe = install_dir.join(exe_file_name());
     if exe.exists() {
         schedule_self_delete(&exe);
         lines.push(format!("removed {} (self-delete scheduled)", exe_file_name()));
     }
+    lines
+}
+
+/// Delete everything the program added to the install dir except the
+/// installed exe and its SteamVR manifest: sessions/, analysis cache,
+/// config, screenshots, ... Leaves the program itself installed.
+pub fn purge_data(install_dir: &std::path::Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let keep = [exe_file_name(), "benchmark_your_friends.vrmanifest"];
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return vec!["no install dir found".into()];
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !keep.contains(&name.as_str()) {
+            let path = e.path();
+            if path.is_dir() { let _ = std::fs::remove_dir_all(&path); } else { let _ = std::fs::remove_file(&path); }
+            lines.push(format!("removed {name}"));
+        }
+    }
+    if lines.is_empty() { lines.push("nothing to purge".into()); }
     lines
 }
 
@@ -338,28 +354,13 @@ pub fn cmd_steamvr(cli: Cli) -> i32 {
 }
 
 pub fn cmd_uninstall(cli: Cli) -> i32 {
-    let (steam_dir, purge, yes, no_stop) = match &cli.cmd {
-        Some(Cmd::Uninstall { steam_dir, purge, yes, no_stop_runner }) =>
-            (steam_dir.clone(), *purge, *yes, *no_stop_runner),
+    let (steam_dir, no_stop) = match &cli.cmd {
+        Some(Cmd::Uninstall { steam_dir, no_stop_runner, .. }) => (steam_dir.clone(), *no_stop_runner),
         _ => return 2,
     };
     let _ = no_stop;
     let install_dir = resolve_install_dir(None);
-    let mut lines = uninstall_all_ex(steam_dir.as_ref(), purge, &install_dir);
-    if !purge && !yes {
-        use std::io::Write;
-        print!("Remove sessions/ data too? [y/N] ");
-        let _ = std::io::stdout().flush();
-        let mut ans = String::new();
-        let _ = std::io::stdin().read_line(&mut ans);
-        if ["y", "yes"].contains(&ans.trim().to_lowercase().as_str()) {
-            let _ = std::fs::remove_dir_all(install_dir.join("sessions"));
-            lines.push("removed sessions/".into());
-        } else {
-            lines.push("kept sessions/ and config.json".into());
-        }
-    }
-    for l in lines { println!("{l}"); }
+    for l in uninstall_all_ex(steam_dir.as_ref(), &install_dir) { println!("{l}"); }
     println!("uninstalled");
     0
 }

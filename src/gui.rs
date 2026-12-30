@@ -50,6 +50,8 @@ pub struct App {
     custom_topx: usize,
     custom_prop: usize,
     custom_kind: usize,
+    purge_confirm: bool,
+    save_graph_rect: Option<egui::Rect>,
 }
 
 /// One completed background incremental-analysis pass.
@@ -261,6 +263,60 @@ fn two_line_label(r: &crate::analysis::Row) -> String {
     } else { r.avatar.clone() }
 }
 
+// Minimal PNG writer: stored (uncompressed) DEFLATE blocks, no deps.
+fn write_png_rgba(path: &std::path::Path, w: usize, h: usize, pixels: &[u8]) -> std::io::Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut dig = Vec::with_capacity(kind.len() + data.len());
+        dig.extend_from_slice(kind); dig.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&dig).to_be_bytes());
+    }
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // RGBA, no interlace
+    // raw scanlines: filter byte 0 + pixels
+    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw.push(0);
+        raw.extend_from_slice(&pixels[y * w * 4..(y + 1) * w * 4]);
+    }
+    // zlib stream: header + stored blocks (<=65535 bytes) + adler32
+    let adler = {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &raw { a = (a + byte as u32) % 65521; b = (b + a) % 65521; }
+        (b << 16) | a
+    };
+    let mut z = vec![0x78, 0x01];
+    let mut off = 0;
+    loop {
+        let n = raw.len().saturating_sub(off).min(65535);
+        z.push(if off + n >= raw.len() { 1 } else { 0 });
+        z.extend_from_slice(&(n as u16).to_le_bytes());
+        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        z.extend_from_slice(&raw[off..off + n]);
+        off += n;
+        if off >= raw.len() { break; }
+    }
+    z.extend_from_slice(&adler.to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out)
+}
+
+
 impl App {
     fn new(cfg: HashMap<String, serde_json::Value>, cfg_path: Option<PathBuf>) -> Self {
         let overlay_state = Arc::new(Mutex::new(OverlayState::new()));
@@ -295,7 +351,7 @@ impl App {
             last_inc_time: None, last_full_time: None,
             debug_log: vec![], status_msg: "ready".into(), details_query: String::new(),
             result_sel: 0, detail_selected: None, log_text: String::new(), probe_text: String::new(),
-            custom_topx: 10, custom_prop: 1, custom_kind: 0,
+            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, save_graph_rect: None,
         };
         // in-headset overlay: opt-in setting, off by default
         if app.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -391,6 +447,21 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
+        if self.save_graph_rect.is_some() {
+            let mut done = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        if let Some(rect) = self.save_graph_rect.take() {
+                            self.save_graph_image(image, rect, ctx.pixels_per_point());
+                            done = true;
+                        }
+                        break;
+                    }
+                }
+            });
+            let _ = done;
+        }
         // auto-start recording on launch (once)
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -554,6 +625,28 @@ impl App {
                 self.sel_frames = frames; self.sel_events = events;
                 self.sel_rep = Some(rep);
             }
+        }
+    }
+
+    fn save_graph_image(&mut self, image: &egui::ColorImage, rect: egui::Rect, ppp: f32) {
+        let x0 = (rect.min.x * ppp).round().max(0.0) as usize;
+        let y0 = (rect.min.y * ppp).round().max(0.0) as usize;
+        let x1 = ((rect.max.x * ppp).round() as usize).min(image.width());
+        let y1 = ((rect.max.y * ppp).round() as usize).min(image.height());
+        if x1 <= x0 || y1 <= y0 { self.status_msg = "graph save failed: empty region".into(); return; }
+        let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = image.pixels[y * image.width() + x];
+                pixels.extend_from_slice(&[c.r(), c.g(), c.b(), c.a()]);
+            }
+        }
+        let dir = crate::steamvr::resolve_install_dir(None).join("shots");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("graph_{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
+        match write_png_rgba(&path, x1 - x0, y1 - y0, &pixels) {
+            Ok(()) => self.status_msg = format!("saved graph to {}", path.display()),
+            Err(e) => self.status_msg = format!("graph save failed: {e}"),
         }
     }
 
@@ -832,7 +925,14 @@ impl App {
         egui::Frame::canvas(ui.style()).show(ui, |ui| {
             let avail = ui.available_size();
             let want = egui::vec2(avail.x.max(200.0), avail.y.max(160.0));
-            let (rect, _resp) = ui.allocate_at_least(want, Sense::hover());
+            let (rect, resp) = ui.allocate_at_least(want, Sense::hover());
+            resp.context_menu(|ui| {
+                if ui.button(self.tr("Save graph to disk", "グラフを保存")).clicked() {
+                    self.save_graph_rect = Some(rect);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    ui.close_menu();
+                }
+            });
             let painter = ui.painter_at(rect);
             self.draw_graph(&painter, rect, ui.ctx());
         });
@@ -860,7 +960,14 @@ impl App {
         egui::Frame::canvas(ui.style()).show(ui, |ui| {
             let avail = ui.available_size();
             let want = egui::vec2(avail.x.max(200.0), avail.y.max(160.0));
-            let (rect, _resp) = ui.allocate_at_least(want, Sense::hover());
+            let (rect, resp) = ui.allocate_at_least(want, Sense::hover());
+            resp.context_menu(|ui| {
+                if ui.button(self.tr("Save graph to disk", "グラフを保存")).clicked() {
+                    self.save_graph_rect = Some(rect);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    ui.close_menu();
+                }
+            });
             let painter = ui.painter_at(rect);
             let Some(rep) = self.sel_rep.clone() else {
                 painter.text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP,
@@ -1323,9 +1430,26 @@ impl App {
                 if ui.button(self.tr("Install...", "インストール...")).clicked() {
                     self.status_msg = crate::steamvr::install_all(None, true, None).join(" | ");
                 }
-                if ui.button(self.tr("Uninstall...", "アンインストール...")).clicked() { self.status_msg = crate::steamvr::uninstall_all(None, false).join(" | "); }
+                if ui.button(self.tr("Uninstall...", "アンインストール...")).clicked() { self.status_msg = crate::steamvr::uninstall_all(None).join(" | "); }
             });
-            ui.label(egui::RichText::new(self.tr("Install registers the app with SteamVR (autostart); Uninstall removes it.", "インストールで SteamVR に登録（自動起動）します。アンインストールで削除します。")).small().color(Color32::from_gray(150)));
+            ui.label(egui::RichText::new(self.tr("Install registers the app with SteamVR (autostart); Uninstall removes it. Your recorded data (sessions/ and analysis_cache.json) is left in place.", "インストールで SteamVR に登録（自動起動）します。アンインストールで削除します。録画データ（sessions/ と analysis_cache.json）は残ります。")).small().color(Color32::from_gray(150)));
+            ui.add_space(4.0);
+            if !self.purge_confirm {
+                let mut btn = egui::Button::new(egui::RichText::new(self.tr("Purge data...", "データを削除...")).strong().color(Color32::WHITE));
+                btn = btn.fill(Color32::from_rgb(190, 40, 40));
+                if ui.add(btn).clicked() { self.purge_confirm = true; }
+            } else {
+                ui.label(egui::RichText::new(self.tr("Are you sure? This will delete everything the program added (sessions, analysis cache, config, screenshots). The installed program itself stays.", "本当に削除しますか？プログラムが追加したすべて（sessions、分析キャッシュ、設定、スクリーンショット）が削除されます。インストールされたプログラム自体は残ります。")).color(Color32::from_rgb(230, 120, 120)));
+                ui.horizontal(|ui| {
+                    let mut yes = egui::Button::new(egui::RichText::new(self.tr("Yes, delete everything", "はい、すべて削除")).strong().color(Color32::WHITE));
+                    yes = yes.fill(Color32::from_rgb(190, 40, 40));
+                    if ui.add(yes).clicked() {
+                        self.purge_confirm = false;
+                        self.status_msg = crate::steamvr::purge_data(&crate::steamvr::resolve_install_dir(None)).join(" | ");
+                    }
+                    if ui.button(self.tr("Cancel", "キャンセル")).clicked() { self.purge_confirm = false; }
+                });
+            }
         });
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
