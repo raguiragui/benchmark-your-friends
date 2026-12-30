@@ -10,6 +10,8 @@ Download from releases, and run the exe. Don't trust it? The source is here and 
 
 Why all milliseconds? Your computer has 11.1ms to produce a frame to reach 90fps. If an avatar takes 1ms to render (CPU and GPU mostly run at the same time) then you can run 11 of them (and the world) before you dip below 90fps. 
 
+_Passive mode_ - Data is also collected from people joining and leaving instances, but this is slow and noisy so while you don't actually have to do anything if you run this for months, it's not going to be good data.
+
 **Installation is done in Settings -> Install.** this makes it start and stop with steamvr. 
 
 There's also some graphing tools and stuff but it's fairly self explanatory. 
