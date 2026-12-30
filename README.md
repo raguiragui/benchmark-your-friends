@@ -6,7 +6,7 @@
 
 Download from releases, and run the exe. Don't trust it? The source is here and you can build it yourself. 
 
-**When running, hide and show people's avatars.** That's it. Try to give 5 seconds between hide/show events and keep your menu up and don't run around too much. This tool takes the performance difference that avatar did to your framerate. 
+**Hide and show people's avatars while the tool is running** That's it. Try to give 5 seconds between hide/show events and keep your menu up and don't run around too much. This tool takes the performance difference that avatar did to your framerate. 
 
 Why all milliseconds? Your computer has 11.1ms to produce a frame to reach 90fps. If an avatar takes 1ms to render (CPU and GPU mostly run at the same time) then you can run 11 of them (and the world) before you dip below 90fps. 
 
