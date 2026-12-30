@@ -441,8 +441,13 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("avatar show/hide x SteamVR frametimes").small().color(Color32::from_gray(150)));
             ui.add_space(10.0);
             ui.separator();
-            for (i, (icon, name)) in [("●", "Record"), ("▲", "Results"), ("◈", "Graphs"), ("✎", "Custom Graph"), ("≡", "Details"), ("⚙", "Debug"), ("★", "Settings")].iter().enumerate() {
-                if ui.selectable_label(self.tab == i, format!("{icon}  {name}")).clicked() { self.tab = i; }
+            let nav: [(&str, &str, &str); 7] = [
+                ("●", "Record", "記録"), ("▲", "Results", "結果"), ("◈", "Graphs", "グラフ"),
+                ("✎", "Custom Graph", "カスタムグラフ"), ("≡", "Details", "詳細"),
+                ("⚙", "Debug", "デバッグ"), ("★", "Settings", "設定"),
+            ];
+            for (i, (icon, en, ja)) in nav.iter().enumerate() {
+                if ui.selectable_label(self.tab == i, format!("{icon}  {}", self.tr(en, ja))).clicked() { self.tab = i; }
             }
             ui.add_space(12.0);
             ui.separator();
@@ -461,7 +466,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let recording = self.rec_status().map_or(false, |st| st.running);
-                if ui.button(if recording { "■ Stop" } else { "▶ Start" }).clicked() {
+                if ui.button(if recording { self.tr("■ Stop", "■ 停止") } else { self.tr("▶ Start", "▶ 開始") }).clicked() {
                     if recording { self.on_stop(); } else { self.on_start(); }
                 }
                 if let Some(st) = self.rec_status() {
@@ -488,6 +493,13 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn is_jp(&self) -> bool {
+        self.cfg.get("language").and_then(|v| v.as_str()) == Some("ja")
+    }
+    fn tr(&self, en: &'static str, ja: &'static str) -> &'static str {
+        if self.is_jp() { ja } else { en }
+    }
+
     fn rec_status(&self) -> Option<crate::recorder::Status> {
         self.rec.as_ref().and_then(|r| r.lock().ok().map(|mut g| g.status()))
     }
@@ -567,7 +579,7 @@ impl App {
 
 impl App {
     fn ui_record(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Live capture");
+        ui.heading(self.tr("Live capture", "ライブキャプチャ"));
         ui.label(egui::RichText::new("Recording starts automatically on launch. Close the window to stop.").color(Color32::from_gray(160)));
         ui.add_space(6.0);
         // stat cards: wrap to the window width instead of a fixed row
@@ -670,7 +682,7 @@ impl App {
     }
 
     fn ui_results(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Results");
+        ui.heading(self.tr("Results", "結果"));
         ui.horizontal(|ui| {
             let choices = self.session_choices();
             if choices.len() > (self.result_sel + 0).min(usize::MAX) {
@@ -819,7 +831,7 @@ impl App {
     }
 
     fn ui_custom(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Custom graph");
+        ui.heading(self.tr("Custom graph", "カスタムグラフ"));
         ui.label(egui::RichText::new("Same analysis as Results, re-ranked by the property you pick.").color(Color32::from_gray(160)));
         ui.horizontal_wrapped(|ui| {
             ui.label("Top X:");
@@ -1108,7 +1120,7 @@ impl App {
     }
 
     fn ui_details(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Details");
+        ui.heading(self.tr("Details", "詳細"));
         ui.horizontal(|ui| {
             ui.label("filter:");
             ui.text_edit_singleline(&mut self.details_query);
@@ -1235,7 +1247,7 @@ impl App {
 
 
     fn ui_debug(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Debug");
+        ui.heading(self.tr("Debug", "デバッグ"));
         let st = self.rec_status();
         let diag: Vec<(&str, String)> = vec![
             ("time", parse::iso_utc(now_epoch())),
@@ -1267,11 +1279,22 @@ impl App {
 
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
+        ui.heading(self.tr("Settings", "設定"));
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("app behavior").strong());
+            ui.label(egui::RichText::new(self.tr("app behavior", "アプリの動作")).strong());
+            ui.horizontal(|ui| {
+                let jp = self.is_jp();
+                if ui.radio(jp, "日本語").clicked() && !jp {
+                    self.cfg.insert("language".into(), serde_json::json!("ja"));
+                    crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+                }
+                if ui.radio(!jp, "English").clicked() && jp {
+                    self.cfg.insert("language".into(), serde_json::json!("en"));
+                    crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
+                }
+            });
             let mut ov = self.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            if ui.checkbox(&mut ov, "In-headset dashboard overlay (HTTP server, off by default)").changed() {
+            if ui.checkbox(&mut ov, self.tr("In-headset dashboard overlay (HTTP server, off by default)", "ヘッドセット内ダッシュボードオーバーレイ（HTTP サーバー、既定ではオフ）")).changed() {
                 self.cfg.insert("overlay_enabled".into(), serde_json::json!(ov));
                 crate::io::save_config(&self.cfg, self.cfg_path.as_deref());
                 if ov {
@@ -1286,12 +1309,12 @@ impl App {
                 let _ = crate::steamvr::register_steamvr_app_at(None, true, &install_dir);
             }
             ui.horizontal(|ui| {
-                if ui.button("Install...").clicked() {
+                if ui.button(self.tr("Install...", "インストール...")).clicked() {
                     self.status_msg = crate::steamvr::install_all(None, true, true, true, None).join(" | ");
                 }
-                if ui.button("Uninstall...").clicked() { self.status_msg = crate::steamvr::uninstall_all(None, false).join(" | "); }
+                if ui.button(self.tr("Uninstall...", "アンインストール...")).clicked() { self.status_msg = crate::steamvr::uninstall_all(None, false).join(" | "); }
             });
-            ui.label(egui::RichText::new("Install registers the app with SteamVR (autostart); Uninstall removes it.").small().color(Color32::from_gray(150)));
+            ui.label(egui::RichText::new(self.tr("Install registers the app with SteamVR (autostart); Uninstall removes it.", "インストールで SteamVR に登録（自動起動）します。アンインストールで削除します。")).small().color(Color32::from_gray(150)));
         });
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {

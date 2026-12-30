@@ -16,6 +16,7 @@ pub fn load_config(path: Option<&Path>) -> HashMap<String, serde_json::Value> {
     cfg.insert("last_session".into(), serde_json::json!(null));
     cfg.insert("start_with_windows".into(), serde_json::json!(false));
     cfg.insert("start_with_steamvr".into(), serde_json::json!(false));
+    cfg.insert("language".into(), serde_json::json!("en"));
     cfg.insert("overlay_port".into(), serde_json::json!(8117));
     cfg.insert("overlay_enabled".into(), serde_json::json!(false));
     let p = path.map(PathBuf::from).unwrap_or_else(|| app_dir().join("config.json"));
