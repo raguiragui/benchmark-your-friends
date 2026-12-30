@@ -150,9 +150,6 @@ pub fn steamvr_app_autolaunch(steam_dir: Option<&PathBuf>) -> Option<bool> {
     read_json(&cfg_file)["autolaunch"].as_bool()
 }
 
-pub const TASK_NAME: &str = "Benchmark Your Friends";
-pub const UNINSTALL_KEY: &str = r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\BenchmarkYourFriends";
-
 /// The one place the install dir is resolved: an explicit target, else
 /// %USERPROFILE%\benchmark-your-friends, else the exe's own dir.
 /// Installer and uninstaller both go through this so they target the
@@ -167,14 +164,13 @@ pub fn resolve_install_dir(target: Option<&std::path::Path>) -> PathBuf {
 }
 
 pub fn uninstall_all(steam_dir: Option<&PathBuf>, purge: bool) -> Vec<String> {
-    uninstall_all_ex(steam_dir, purge, false, &resolve_install_dir(None))
+    uninstall_all_ex(steam_dir, purge, &resolve_install_dir(None))
 }
 
-pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, remove_exe: bool, install_dir: &std::path::Path) -> Vec<String> {
+pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, install_dir: &std::path::Path) -> Vec<String> {
     let mut lines = Vec::new();
-    // Only stop other instances when removing the exe itself, so a GUI
-    // Uninstall... does not kill the window it was clicked from.
-    if remove_exe && stop_running_processes(install_dir) { lines.push("stopped background runner".into()); }
+    // Stop other instances; skip this one (GUI Uninstall may run from it).
+    if stop_running_processes(install_dir) { lines.push("stopped background runner".into()); }
     if let Some(sd) = steam_dir.cloned().or_else(find_steam_dir) {
         if unregister_steamvr_app_at(Some(&sd), install_dir) {
             lines.push("SteamVR registration removed (autolaunch off)".into());
@@ -195,23 +191,17 @@ pub fn uninstall_all_ex(steam_dir: Option<&PathBuf>, purge: bool, remove_exe: bo
         let _ = std::fs::remove_file(&manifest);
         lines.push("removed benchmark_your_friends.vrmanifest".into());
     }
-    remove_shortcuts();
-    // delete_scheduled_task covers the autostart entry on both platforms
-    // (schtasks on Windows, the .desktop file on Linux).
-    if delete_scheduled_task() { lines.push("removed scheduled task".into()); }
-    if remove_uninstall_reg() { lines.push("removed Add/Remove Programs entry".into()); }
     if purge {
         let cfg = install_dir.join("config.json");
         if cfg.exists() { let _ = std::fs::remove_file(&cfg); lines.push("removed config.json".into()); }
         let sessions = install_dir.join("sessions");
         if sessions.is_dir() { let _ = std::fs::remove_dir_all(&sessions); lines.push("removed sessions/".into()); }
     }
-    if remove_exe {
-        let exe = install_dir.join(exe_file_name());
-        if exe.exists() {
-            schedule_self_delete(&exe);
-            lines.push(format!("removed {} (self-delete scheduled)", exe_file_name()));
-        }
+    // Remove the copied exe (self-delete: it may be the running one).
+    let exe = install_dir.join(exe_file_name());
+    if exe.exists() {
+        schedule_self_delete(&exe);
+        lines.push(format!("removed {} (self-delete scheduled)", exe_file_name()));
     }
     lines
 }
@@ -294,196 +284,9 @@ fn schedule_self_delete(exe: &std::path::Path) {
     }
 }
 
-fn shortcut_paths() -> Vec<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut v = Vec::new();
-        if let Ok(d) = std::env::var("USERPROFILE") {
-            v.push(PathBuf::from(&d).join(r"Desktop\Benchmark Your Friends.lnk"));
-        }
-        if let Ok(a) = std::env::var("APPDATA") {
-            v.push(PathBuf::from(&a).join(r"Microsoft\Windows\Start Menu\Programs\Benchmark Your Friends.lnk"));
-        }
-        v
-    }
-    #[cfg(not(target_os = "windows"))]
-    { Vec::new() }
-}
 
-#[cfg(target_os = "windows")]
-fn make_shortcut_win(target: &std::path::Path, exe: &str, work_dir: &str) -> bool {
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(reserved: *mut core::ffi::c_void, flags: u32) -> i32;
-        fn CoCreateInstance(clsid: *const u8, outer: *mut core::ffi::c_void, ctx: u32, iid: *const u8, out: *mut *mut core::ffi::c_void) -> i32;
-        fn CoUninitialize();
-    }
-    type FnSetPath = unsafe extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32;
-    type FnSetWorkDir = unsafe extern "system" fn(*mut core::ffi::c_void, *const u16) -> i32;
-    type FnSave = unsafe extern "system" fn(*mut core::ffi::c_void, *const u16, i32) -> i32;
-    type FnRelease = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
-    // CLSID_ShellLink {00021401-0000-0000-C000-000000000046},
-    // IID_IShellLinkW {000214F9-0000-0000-C000-000000000046}
-    let clsid: [u8; 16] = [0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00];
-    let iid: [u8; 16] = [0xF9, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00];
-    let init = unsafe { CoInitializeEx(core::ptr::null_mut(), 0x2) };
-    let mut link: *mut core::ffi::c_void = core::ptr::null_mut();
-    let ok = unsafe { CoCreateInstance(clsid.as_ptr(), core::ptr::null_mut(), 1, iid.as_ptr(), &mut link) } == 0 && !link.is_null();
-    if !ok { if init >= 0 { unsafe { CoUninitialize() }; } return false; }
-    let vt = link as *const *const core::ffi::c_void;
-    let slot = |i: usize| -> *const core::ffi::c_void { unsafe { *vt.add(i) } };
-    let set_path: FnSetPath = unsafe { core::mem::transmute(slot(17)) };
-    let set_work: FnSetWorkDir = unsafe { core::mem::transmute(slot(9)) };
-    let save: FnSave = unsafe { core::mem::transmute(slot(18)) }; // IPersistFile::Save (after Query/Add/Release/GetClassID/IsDirty/Load -- see note)
-    let release: FnRelease = unsafe { core::mem::transmute(slot(2)) };
-    let exe_w = wide(exe); let work_w = wide(work_dir); let target_w = wide(&target.display().to_string());
-    let r1 = unsafe { set_path(link, exe_w.as_ptr()) };
-    let r2 = unsafe { set_work(link, work_w.as_ptr()) };
-    // IPersistFile vtable is separate; query it via QueryInterface.
-    type FnQI = unsafe extern "system" fn(*mut core::ffi::c_void, *const u8, *mut *mut core::ffi::c_void) -> i32;
-    let qi: FnQI = unsafe { core::mem::transmute(slot(0)) };
-        let r3 = if r1 == 0 && r2 == 0 {
-        // Save through IShellLinkW vtable slot 18 is wrong; use IPersistFile
-        // obtained via QueryInterface with IID_IPersistFile.
-        let iid_persist: [u8; 16] = [0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00];
-        let mut persist: *mut core::ffi::c_void = core::ptr::null_mut();
-        let q = unsafe { qi(link, iid_persist.as_ptr(), &mut persist) };
-        if q != 0 || persist.is_null() { -1 } else {
-            let pvt = persist as *const *const core::ffi::c_void;
-            let save_fn: FnSave = unsafe { core::mem::transmute(*pvt.add(5)) };
-            let res = unsafe { save_fn(persist, target_w.as_ptr(), 1) };
-            let rel_p: FnRelease = unsafe { core::mem::transmute(*pvt.add(2)) };
-            unsafe { rel_p(persist) };
-            res
-        }
-    } else { -1 };
-    let _ = save;
-    unsafe { release(link) };
-    if init >= 0 { unsafe { CoUninitialize() }; }
-    r3 == 0
-}
-
-pub fn make_shortcuts(install_dir: &std::path::Path) -> Vec<String> {
-    let mut lines = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
-        let exe = install_dir.join(exe_file_name()).display().to_string();
-        for p in shortcut_paths() {
-            if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
-            if make_shortcut_win(&p, &exe, &install_dir.display().to_string()) {
-                lines.push(format!("shortcut: {}", p.display()));
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    { let _ = install_dir; }
-    lines
-}
-
-pub fn remove_shortcuts() {
-    for p in shortcut_paths() { let _ = std::fs::remove_file(p); }
-}
-
-pub fn make_scheduled_task(install_dir: &std::path::Path) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let exe = install_dir.join(exe_file_name()).display().to_string();
-        run_program("schtasks", &["/Create", "/TN", TASK_NAME, "/TR", &format!("\"{exe}\""), "/SC", "ONLOGON", "/RL", "LIMITED", "/F"]).unwrap_or(false)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = install_dir;
-        let Some(dir) = startup_link_path() else { return false };
-        if let Some(parent) = dir.parent() { let _ = std::fs::create_dir_all(parent); }
-        let desktop = format!("[Desktop Entry]\nType=Application\nName=Benchmark Your Friends\nExec={}\nTerminal=false\n",
-            install_dir.join(exe_file_name()).display());
-        std::fs::write(&dir, desktop).is_ok()
-    }
-}
-
-pub fn delete_scheduled_task() -> bool {
-    #[cfg(target_os = "windows")]
-    { run_program("schtasks", &["/Delete", "/TN", TASK_NAME, "/F"]).unwrap_or(false) }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(p) = startup_link_path() { if p.exists() { let _ = std::fs::remove_file(&p); } }
-        false
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn reg_set_strings(key_path: &str, pairs: &[(&str, String)]) -> bool {
-    // UNINSTALL_KEY is HKEY_CURRENT_USER\Software\...\BenchmarkYourFriends
-    let (root, sub) = match key_path.split_once('\\') {
-        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_CURRENT_USER") => (0x80000001isize, rest),
-        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") => (0x80000002isize, rest),
-        _ => return false,
-    };
-    extern "system" {
-        fn RegCreateKeyExW(root: isize, sub: *const u16, reserved: u32, cls: *const u16, opts: u32, sam: u32, out: *mut isize, disp: *mut u32) -> i32;
-        fn RegSetValueExW(key: isize, name: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32;
-        fn RegDeleteTreeW(key: isize, sub: *const u16) -> i32;
-        fn RegCloseKey(key: isize) -> i32;
-    }
-    let mut hk: isize = 0;
-    if unsafe { RegCreateKeyExW(root, wide(sub).as_ptr(), 0, core::ptr::null(), 0, 0x20019, &mut hk, core::ptr::null_mut()) } != 0 { return false; }
-    let ok = pairs.iter().all(|(k, v)| {
-        let data = v.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
-        (unsafe { RegSetValueExW(hk, wide(k).as_ptr(), 0, 1, data.as_ptr() as *const u8, (data.len() * 2) as u32) }) == 0
-    });
-    unsafe { RegCloseKey(hk) };
-    ok
-}
-
-#[cfg(target_os = "windows")]
-fn reg_delete_tree(key_path: &str) -> bool {
-    extern "system" {
-        fn RegOpenKeyExW(root: isize, sub: *const u16, opts: u32, sam: u32, out: *mut isize) -> i32;
-        fn RegDeleteTreeW(key: isize, sub: *const u16) -> i32;
-        fn RegCloseKey(key: isize) -> i32;
-    }
-    let (root, sub) = match key_path.split_once('\\') {
-        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_CURRENT_USER") => (0x80000001isize, rest),
-        Some((r, rest)) if r.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") => (0x80000002isize, rest),
-        _ => return false,
-    };
-    // Open the parent and delete the leaf (previously opened the leaf
-    // itself and deleted "Software" under it, which never matched).
-    let Some((parent, leaf)) = sub.rsplit_once('\\') else { return false; };
-    let mut hk: isize = 0;
-    if unsafe { RegOpenKeyExW(root, wide(parent).as_ptr(), 0, 0x20019, &mut hk) } != 0 { return false; }
-    let ok = unsafe { RegDeleteTreeW(hk, wide(leaf).as_ptr()) } == 0;
-    unsafe { RegCloseKey(hk) };
-    ok
-}
-
-pub fn add_uninstall_reg(install_dir: &std::path::Path) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let exe = install_dir.join(exe_file_name()).display().to_string();
-        let pairs: Vec<(&str, String)> = vec![
-            ("DisplayName", "Benchmark Your Friends".into()),
-            ("Publisher", "raguiragui".into()),
-            ("DisplayIcon", exe.clone()),
-            ("InstallLocation", install_dir.display().to_string()),
-            ("UninstallString", format!("\"{exe}\" uninstall --yes")),
-            ("QuietUninstallString", format!("\"{exe}\" uninstall --yes --purge")),
-        ];
-        reg_set_strings(UNINSTALL_KEY, &pairs)
-    }
-    #[cfg(not(target_os = "windows"))]
-    { let _ = install_dir; false }
-}
-
-pub fn remove_uninstall_reg() -> bool {
-    #[cfg(target_os = "windows")]
-    { reg_delete_tree(UNINSTALL_KEY) }
-    #[cfg(not(target_os = "windows"))]
-    { false }
-}
-
-pub fn install_all(steam_dir: Option<&PathBuf>, autolaunch: bool, gui_autostart: bool,
-                   shortcuts: bool, target: Option<&std::path::Path>) -> Vec<String> {
+pub fn install_all(steam_dir: Option<&PathBuf>, autolaunch: bool,
+                   target: Option<&std::path::Path>) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let install_dir = resolve_install_dir(target);
     let _ = std::fs::create_dir_all(&install_dir);
@@ -500,25 +303,7 @@ pub fn install_all(steam_dir: Option<&PathBuf>, autolaunch: bool, gui_autostart:
         Ok(m) => lines.push(format!("registered SteamVR: {}", m.display())),
         Err(e) => lines.push(format!("SteamVR registration failed: {e}")),
     }
-    if shortcuts { lines.extend(make_shortcuts(&install_dir)); }
-    if gui_autostart && make_scheduled_task(&install_dir) {
-        lines.push(format!("scheduled task '{TASK_NAME}' (GUI at logon)"));
-    }
-    if add_uninstall_reg(&install_dir) { lines.push("Add/Remove Programs entry added".into()); }
     lines
-}
-
-pub fn startup_link_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var("APPDATA").ok().map(|a| {
-            PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Startup\benchmark_your_friends.lnk")
-        })
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Some(std::env::home_dir().unwrap().join(".config/autostart/benchmark_your_friends.desktop"))
-    }
 }
 
 pub fn cmd_steamvr(cli: Cli) -> i32 {
@@ -553,14 +338,14 @@ pub fn cmd_steamvr(cli: Cli) -> i32 {
 }
 
 pub fn cmd_uninstall(cli: Cli) -> i32 {
-    let (steam_dir, purge, yes, no_stop, remove_exe) = match &cli.cmd {
-        Some(Cmd::Uninstall { steam_dir, purge, yes, no_stop_runner, remove_exe }) =>
-            (steam_dir.clone(), *purge, *yes, *no_stop_runner, *remove_exe),
+    let (steam_dir, purge, yes, no_stop) = match &cli.cmd {
+        Some(Cmd::Uninstall { steam_dir, purge, yes, no_stop_runner }) =>
+            (steam_dir.clone(), *purge, *yes, *no_stop_runner),
         _ => return 2,
     };
     let _ = no_stop;
     let install_dir = resolve_install_dir(None);
-    let mut lines = uninstall_all_ex(steam_dir.as_ref(), purge, remove_exe, &install_dir);
+    let mut lines = uninstall_all_ex(steam_dir.as_ref(), purge, &install_dir);
     if !purge && !yes {
         use std::io::Write;
         print!("Remove sessions/ data too? [y/N] ");
@@ -581,12 +366,12 @@ pub fn cmd_uninstall(cli: Cli) -> i32 {
 
 
 pub fn cmd_install(cli: Cli) -> i32 {
-    let (dir, steam_dir, autolaunch, gui_autostart, shortcuts) = match &cli.cmd {
-        Some(Cmd::Install { dir, steam_dir, no_autolaunch, no_gui_autostart, no_shortcuts }) =>
-            (dir.clone(), steam_dir.clone(), !no_autolaunch, !no_gui_autostart, !no_shortcuts),
+    let (dir, steam_dir, autolaunch) = match &cli.cmd {
+        Some(Cmd::Install { dir, steam_dir, no_autolaunch }) =>
+            (dir.clone(), steam_dir.clone(), !no_autolaunch),
         _ => return 2,
     };
-    for l in install_all(steam_dir.as_ref(), autolaunch, gui_autostart, shortcuts, dir.as_deref()) {
+    for l in install_all(steam_dir.as_ref(), autolaunch, dir.as_deref()) {
         println!("{l}");
     }
     println!("installed");

@@ -218,7 +218,7 @@ pub fn cmd_selftest(cli: Cli) -> i32 {
     println!("\n[4] install / uninstall");
     let fake_steam = tmp.join("fake_steam");
     let fake_install = tmp.join("installed");
-    let lines = steamvr::install_all(Some(&fake_steam), true, true, true, Some(&fake_install));
+    let lines = steamvr::install_all(Some(&fake_steam), true, Some(&fake_install));
     check(&mut failures, "install produced lines", !lines.is_empty(), &lines.join("; "));
     check(&mut failures, "install wrote vrmanifest", fake_install.join("benchmark_your_friends.vrmanifest").exists(), "");
     check(&mut failures, "install registered appconfig",
@@ -227,7 +227,7 @@ pub fn cmd_selftest(cli: Cli) -> i32 {
           fake_steam.join("config/vrappconfig/benchmark_your_friends.vrappconfig").exists(), "");
     let vrc_txt = std::fs::read_to_string(fake_steam.join("config/vrappconfig/benchmark_your_friends.vrappconfig")).unwrap_or_default();
     check(&mut failures, "autolaunch on", vrc_txt.contains("\"autolaunch\": true"), "");
-    let lines = steamvr::uninstall_all_ex(Some(&fake_steam), true, false, &fake_install);
+    let lines = steamvr::uninstall_all_ex(Some(&fake_steam), true, &fake_install);
     check(&mut failures, "uninstall logged", lines.len() >= 2, &lines.join("; "));
     check(&mut failures, "uninstall removed vrmanifest", !fake_install.join("benchmark_your_friends.vrmanifest").exists(), "");
     check(&mut failures, "uninstall removed vrappconfig", !fake_steam.join("config/vrappconfig/benchmark_your_friends.vrappconfig").exists(), "");

@@ -1321,7 +1321,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if ui.button(self.tr("Install...", "インストール...")).clicked() {
-                    self.status_msg = crate::steamvr::install_all(None, true, true, true, None).join(" | ");
+                    self.status_msg = crate::steamvr::install_all(None, true, None).join(" | ");
                 }
                 if ui.button(self.tr("Uninstall...", "アンインストール...")).clicked() { self.status_msg = crate::steamvr::uninstall_all(None, false).join(" | "); }
             });

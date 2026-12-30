@@ -139,10 +139,6 @@ enum Cmd {
         steam_dir: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         no_autolaunch: bool,
-        #[arg(long, default_value_t = false)]
-        no_gui_autostart: bool,
-        #[arg(long, default_value_t = false)]
-        no_shortcuts: bool,
     },
     Uninstall {
         #[arg(long)]
@@ -153,8 +149,6 @@ enum Cmd {
         yes: bool,
         #[arg(long, default_value_t = false)]
         no_stop_runner: bool,
-        #[arg(long, default_value_t = false)]
-        remove_exe: bool,
     },
 }
 
