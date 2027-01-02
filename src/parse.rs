@@ -21,6 +21,8 @@ pub struct Event {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub no_frames: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,7 +34,7 @@ pub struct Event {
 impl Event {
     pub fn new(kind: &str, epoch: f64) -> Self {
         Event { kind: kind.into(), epoch, ts: None, name: None, user_id: None,
-                state: None, detail: None, avatar: None, scene_pid: None,
+                state: None, detail: None, avatar: None, no_frames: false, scene_pid: None,
                 scene_app: None, to_file: None }
     }
     pub fn ts(mut self) -> Self {

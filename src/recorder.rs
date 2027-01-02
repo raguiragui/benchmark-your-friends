@@ -214,7 +214,7 @@ impl Recorder {
             "started_utc": iso_utc(now_epoch()), "tz_offset_h": self.tz,
             "poll_s": self.poll, "out_dir": self.out_dir.to_string_lossy(),
             "log": {"dir": self.log_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
-                    "file": null, "start": "beginning"},
+                    "file": null, "start": "end"},
             "openvr": {"enabled": self.use_openvr, "dll": null,
                        "compositor_version": null, "hz": null, "hmd": null,
                        "stride": null, "connects": 0, "errors": []},
@@ -342,7 +342,10 @@ impl Recorder {
         self.poll
     }
 
-    fn emit_event(&mut self, ev: Event) {
+    fn emit_event(&mut self, mut ev: Event) {
+        // No frame data yet (OpenVR not connected): mark it so the feed
+        // and the stored log show the event had no frametime to pair with.
+        if self.n_frames == 0 { ev.no_frames = true; }
         self.pending_events.push(ev.clone());
         if let Some(f) = &mut self.events_f {
             let _ = writeln!(f, "{}", serde_json::to_string(&ev).unwrap_or_default());

@@ -110,6 +110,7 @@ pub fn confidence_score(row: &Row) -> i32 {
         "HIGH" => 20.0, "MEDIUM" => 12.0, "LOW" => 5.0, _ => 0.0,
     };
     if row.drift_confounded { score -= 10.0; }
+    score -= 15.0 * row.partial_frac;
     score.round().clamp(0.0, 100.0) as i32
 }
 
@@ -130,6 +131,8 @@ pub struct Row {
     pub n_dq: usize,           // pairs disqualified (skip reason)
     #[serde(default)]
     pub n_considered: usize,   // all pairs evaluated
+    #[serde(default)]
+    pub partial_frac: f64,   // share of kept pairs using the half-settle fallback
     #[serde(default)]
     pub deltas: BTreeMap<String, f64>,       // delta_<m>_ms
     #[serde(default)]
@@ -173,6 +176,8 @@ pub struct Pair {
     pub n_show: usize,
     #[serde(default)]
     pub weight: f64,
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default)]
     pub stats: BTreeMap<String, (f64, f64, f64)>, // mname -> (hide_med, show_med, delta)
 }
@@ -258,6 +263,31 @@ fn build_intervals(events: &[Event]) -> HashMap<String, Vec<(f64, Option<f64>, O
     out
 }
 
+fn window_frames_with_settle<'a>(frames: &'a [Frame], frame_epochs: &[f64], sorted_event_times: &[f64],
+                               lo: f64, hi: f64, settle: f64) -> Vec<&'a Frame> {
+    let i = frame_epochs.partition_point(|&x| x < lo);
+    let j = frame_epochs.partition_point(|&x| x <= hi);
+    frames[i..j].iter().filter(|f| {
+        let idx = sorted_event_times.partition_point(|&x| x <= f.epoch);
+        idx == 0 || (f.epoch - sorted_event_times[idx - 1]) >= settle
+    }).collect()
+}
+
+/// Full-settle windows, falling back to half settle when that leaves
+/// <25 frames (toggles closer than settle+window). Fallback pairs are
+/// marked partial: usable, but lower weight/confidence.
+fn window_pair<'a>(frames: &'a [Frame], frame_epochs: &[f64], sorted_event_times: &[f64],
+               hide: (f64, f64), show: (f64, f64), settle: f64) -> (Vec<&'a Frame>, Vec<&'a Frame>, bool) {
+    let mut fh = window_frames_with_settle(frames, frame_epochs, sorted_event_times, hide.0, hide.1, settle);
+    let mut fs = window_frames_with_settle(frames, frame_epochs, sorted_event_times, show.0, show.1, settle);
+    if fh.len() < 25 || fs.len() < 25 {
+        let fh2 = window_frames_with_settle(frames, frame_epochs, sorted_event_times, hide.0, hide.1, settle * 0.5);
+        let fs2 = window_frames_with_settle(frames, frame_epochs, sorted_event_times, show.0, show.1, settle * 0.5);
+        if fh2.len() >= 25 && fs2.len() >= 25 { fh = fh2; fs = fs2; return (fh, fs, true); }
+    }
+    (fh, fs, false)
+}
+
 fn bench_pairs(
     frames: &[Frame], frame_epochs: &[f64],
     ivs: &[(f64, Option<f64>, Option<String>)],
@@ -274,12 +304,7 @@ fn bench_pairs(
     };
     let _ = settle_ok;
     let window_frames = |lo: f64, hi: f64| -> Vec<&Frame> {
-        let i = frame_epochs.partition_point(|&x| x < lo);
-        let j = frame_epochs.partition_point(|&x| x <= hi);
-        frames[i..j].iter().filter(|f| {
-            let idx = sorted_event_times.partition_point(|&x| x <= f.epoch);
-            idx == 0 || (f.epoch - sorted_event_times[idx - 1]) >= opts.settle
-        }).collect()
+        window_frames_with_settle(frames, frame_epochs, sorted_event_times, lo, hi, opts.settle)
     };
     let any_in = |ts: &[f64], lo: f64, hi: f64| -> bool {
         let i = ts.partition_point(|&x| x < lo);
@@ -323,7 +348,7 @@ fn bench_pairs(
         let skip = |reason: &str| Pair {
             direction: direction.to_string(), hide: (hide_lo, Some(hide_hi)),
             show: (show_lo, Some(show_hi)), skip: Some(reason.into()),
-            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(),
+            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(), partial: false,
         };
         let span_lo = hide_lo.min(show_lo) - opts.contam_margin;
         let span_hi = hide_hi.max(show_hi) + opts.contam_margin;
@@ -352,8 +377,7 @@ fn bench_pairs(
             pairs.push(skip("avatar change inside show window")); continue;
         }
         let worn_avatar = prior_avatar.unwrap_or_else(|| "(unknown)".into());
-        let fh = window_frames(hide_lo, hide_hi);
-        let fs = window_frames(show_lo, show_hi);
+        let (fh, fs, partial) = window_pair(frames, frame_epochs, sorted_event_times, (hide_lo, hide_hi), (show_lo, show_hi), opts.settle);
         // Frame lag spike: a single frame >= opts.spike x the window
         // median (and >= 25 ms) disqualifies the whole pair.
         let has_spike = |ws: &[&Frame]| -> bool {
@@ -395,7 +419,7 @@ fn bench_pairs(
             direction: direction.to_string(), hide: (hide_lo, Some(hide_hi)),
             show: (show_lo, Some(show_hi)), skip: None,
             worn_avatar: Some(worn_avatar), n_hide: fh.len(), n_show: fs.len(),
-            weight: (fh.len().min(fs.len())) as f64, stats,
+            weight: (fh.len().min(fs.len())) as f64 * if partial { 0.5 } else { 1.0 }, stats, partial,
         });
     }
     pairs
@@ -414,12 +438,7 @@ fn bench_leave_pairs(
     metrics: &[(String, String)], last_frame_epoch: f64,
 ) -> Vec<Pair> {
     let window_frames = |lo: f64, hi: f64| -> Vec<&Frame> {
-        let i = frame_epochs.partition_point(|&x| x < lo);
-        let j = frame_epochs.partition_point(|&x| x <= hi);
-        frames[i..j].iter().filter(|f| {
-            let idx = sorted_event_times.partition_point(|&x| x <= f.epoch);
-            idx == 0 || (f.epoch - sorted_event_times[idx - 1]) >= opts.settle
-        }).collect()
+        window_frames_with_settle(frames, frame_epochs, sorted_event_times, lo, hi, opts.settle)
     };
     let any_in = |ts: &[f64], lo: f64, hi: f64| -> bool {
         let i = ts.partition_point(|&x| x < lo);
@@ -438,7 +457,7 @@ fn bench_leave_pairs(
         let skip = |reason: &str| Pair {
             direction: "s2h".into(), hide: (hide_lo, Some(hide_hi)),
             show: (show_lo, Some(show_hi)), skip: Some(reason.into()),
-            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(),
+            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(), partial: false,
         };
         let span_lo = show_lo - opts.contam_margin;
         let span_hi = hide_hi + opts.contam_margin;
@@ -471,8 +490,7 @@ fn bench_leave_pairs(
             pairs.push(skip("avatar change inside show window")); continue;
         }
         let worn_avatar = prior_avatar.unwrap_or_else(|| "(unknown)".into());
-        let fh = window_frames(hide_lo, hide_hi);
-        let fs = window_frames(show_lo, show_hi);
+        let (fh, fs, partial) = window_pair(frames, frame_epochs, sorted_event_times, (hide_lo, hide_hi), (show_lo, show_hi), opts.settle);
         let has_spike = |ws: &[&Frame]| -> bool {
             let vals: Vec<f64> = ws.iter().filter_map(|f| f.interval_ms).collect();
             if vals.len() < 10 { return false; }
@@ -509,7 +527,7 @@ fn bench_leave_pairs(
             direction: "s2h".into(), hide: (hide_lo, Some(hide_hi)),
             show: (show_lo, Some(show_hi)), skip: None,
             worn_avatar: Some(worn_avatar), n_hide: fh.len(), n_show: fs.len(),
-            weight: (fh.len().min(fs.len())) as f64, stats,
+            weight: (fh.len().min(fs.len())) as f64 * if partial { 0.5 } else { 1.0 }, stats, partial,
         });
     }
     pairs
@@ -528,18 +546,12 @@ fn eval_window_pair(
     let skip = |reason: &str| Pair {
         direction: direction.into(), hide: (hide_win.0, Some(hide_win.1)),
         show: (show_win.0, Some(show_win.1)), skip: Some(reason.into()),
-        worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(),
+        worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(), partial: false,
     };
     let window_frames = |lo: f64, hi: f64| -> Vec<&Frame> {
-        let i = frame_epochs.partition_point(|&x| x < lo);
-        let j = frame_epochs.partition_point(|&x| x <= hi);
-        frames[i..j].iter().filter(|f| {
-            let idx = sorted_event_times.partition_point(|&x| x <= f.epoch);
-            idx == 0 || (f.epoch - sorted_event_times[idx - 1]) >= opts.settle
-        }).collect()
+        window_frames_with_settle(frames, frame_epochs, sorted_event_times, lo, hi, opts.settle)
     };
-    let fh = window_frames(hide_win.0, hide_win.1);
-    let fs = window_frames(show_win.0, show_win.1);
+    let (fh, fs, partial) = window_pair(frames, frame_epochs, sorted_event_times, hide_win, show_win, opts.settle);
     let has_spike = |ws: &[&Frame]| -> bool {
         let vals: Vec<f64> = ws.iter().filter_map(|f| f.interval_ms).collect();
         if vals.len() < 10 { return false; }
@@ -572,7 +584,7 @@ fn eval_window_pair(
         direction: direction.into(), hide: (hide_win.0, Some(hide_win.1)),
         show: (show_win.0, Some(show_win.1)), skip: None,
         worn_avatar: Some(worn_avatar), n_hide: fh.len(), n_show: fs.len(),
-        weight: (fh.len().min(fs.len())) as f64, stats,
+        weight: (fh.len().min(fs.len())) as f64 * if partial { 0.5 } else { 1.0 }, stats, partial,
     }
 }
 
@@ -600,7 +612,7 @@ fn bench_join_pairs(
         let skip = |reason: &str| Pair {
             direction: "h2s".into(), hide: (hide_win.0, Some(hide_win.1)),
             show: (show_win.0, Some(show_win.1)), skip: Some(reason.into()),
-            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(),
+            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(), partial: false,
         };
         let span_lo = hide_win.0 - opts.contam_margin;
         let span_hi = show_win.1 + opts.contam_margin;
@@ -679,13 +691,13 @@ fn bench_switch_pairs(
             else if before == "show" && after == "hide" { "s2h" } else {
                 pairs.push(Pair { direction: "s2s".into(), hide: (hide_win.0, Some(hide_win.1)),
                     show: (show_win.0, Some(show_win.1)), skip: Some("no visibility change (show->show)".into()),
-                    worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default() });
+                    worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(), partial: false });
                 continue;
             };
         let skip = |reason: &str| Pair {
             direction: direction.into(), hide: (hide_win.0, Some(hide_win.1)),
             show: (show_win.0, Some(show_win.1)), skip: Some(reason.into()),
-            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(),
+            worn_avatar: None, n_hide: 0, n_show: 0, weight: 0.0, stats: Default::default(), partial: false,
         };
         if idx == 0 {
             pairs.push(skip("no prior avatar")); continue;
@@ -813,6 +825,9 @@ pub fn aggregate_avatars_world(
             dmax = dmax.max(m_med.abs());
         }
         row.sign_agreement = if agrees.is_empty() { 0.0 } else { (avg(&agrees) * 100.0).round() / 100.0 };
+        // Partial pairs (half-settle fallback) are real data, but less
+        // settled: trim the confidence proportionally.
+        row.partial_frac = if ps.is_empty() { 0.0 } else { ps.iter().filter(|p| p.partial).count() as f64 / ps.len() as f64 };
         row.tier = tier(ps.len(), row.sign_agreement, dmax).into();
         row.drift_confounded = drift;
         // World-aware: SNR of each metric's delta against the background
@@ -1077,6 +1092,8 @@ pub struct IncrementalAnalyzer {
     pub rep: Option<Rep>,
     pub name_map: HashMap<String, String>,
     pub needs_full: bool,
+    pool_version: u64,
+    built_version: u64,
 }
 
 fn pool_key(sess: &str, user: &str, hide: f64, show: f64) -> String {
@@ -1086,14 +1103,14 @@ impl IncrementalAnalyzer {
     pub fn new(metrics: Vec<String>) -> Self {
         IncrementalAnalyzer { metrics, watermarks: Default::default(),
             user_wm: Default::default(), pool: Default::default(),
-            slice_rep: None, rep: None, needs_full: false, name_map: Default::default() }
+            slice_rep: None, rep: None, needs_full: false, name_map: Default::default(), pool_version: 0, built_version: u64::MAX }
     }
     pub fn watermark(&self) -> Option<f64> {
         self.watermarks.values().cloned().fold(None, |a, b| Some(a.map_or(b, |x| x.max(b))))
     }
     pub fn reset(&mut self) {
         self.watermarks.clear(); self.user_wm.clear(); self.name_map.clear();
-        self.pool.clear(); self.slice_rep = None; self.rep = None;
+        self.pool.clear(); self.slice_rep = None; self.rep = None; self.built_version = u64::MAX;
     }
     pub fn feed(&mut self, frames: &[Frame], events: &[Event],
                 session_dir: Option<&std::path::Path>) -> Option<&Rep> {
@@ -1157,6 +1174,7 @@ impl IncrementalAnalyzer {
                 if !self.pool.contains_key(&key)
                     || (self.pool[&key].1.skip.is_some() && pc.skip.is_none()) {
                     self.pool.insert(key, (user.clone(), pc.clone()));
+                    self.pool_version += 1;
                     added.push(pc.clone());
                 }
             }
@@ -1208,6 +1226,8 @@ impl IncrementalAnalyzer {
         self.rep.as_ref()
     }
     fn rebuild_rows(&mut self) {
+        if self.built_version == self.pool_version && self.rep.is_some() { return; }
+        self.built_version = self.pool_version;
         let last_epoch = self.watermark().unwrap_or(0.0);
         let mut grouped: HashMap<String, Vec<Pair>> = HashMap::new();
         for (_k, (user, pc)) in self.pool.iter() {
@@ -1243,7 +1263,7 @@ impl IncrementalAnalyzer {
                     "session_dir": k.split('|').next().unwrap_or(""), "user": user,
                     "direction": pc.direction, "hide": [pc.hide.0, pc.hide.1],
                     "show": [pc.show.0, pc.show.1], "stats": pc.stats,
-                    "weight": pc.weight, "n_hide": pc.n_hide, "n_show": pc.n_show,
+                    "weight": pc.weight, "n_hide": pc.n_hide, "n_show": pc.n_show, "partial": pc.partial,
                     "skip": pc.skip, "worn_avatar": pc.worn_avatar,
                 })
             }).collect::<Vec<_>>(),
@@ -1291,7 +1311,7 @@ impl IncrementalAnalyzer {
                     worn_avatar: item["worn_avatar"].as_str().map(str::to_string),
                     n_hide: item["n_hide"].as_u64().unwrap_or(0) as usize,
                     n_show: item["n_show"].as_u64().unwrap_or(0) as usize,
-                    weight: item["weight"].as_f64().unwrap_or(1.0), stats,
+                    weight: item["weight"].as_f64().unwrap_or(1.0), stats, partial: item["partial"].as_bool().unwrap_or(false),
                 };
                 let user = item["user"].as_str().unwrap_or("").to_string();
                 let key = pool_key(item["session_dir"].as_str().unwrap_or(""), &user, hide.0, show.0);

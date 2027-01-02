@@ -58,26 +58,46 @@ pub struct App {
 /// One completed background incremental-analysis pass.
 struct AnalysisUpdate {
     rep: Option<Rep>,
+    single: Option<PathBuf>,
     newest: Option<(Vec<Frame>, Vec<Event>)>,
     elapsed_ms: f64,
     pool_len: usize,
     n_sessions: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum AnalysisRequest { Tick, RebuildAll }
+#[derive(Clone, PartialEq)]
+enum AnalysisRequest { Tick, RebuildAll, Single(PathBuf) }
 
 /// Background analysis worker: owns the IncrementalAnalyzer so loading
 /// session CSVs, bench_pairs and aggregation never block the UI thread.
 /// Sessions are re-parsed only when their files changed since the last
 /// pass (size/mtime signature), so on large data sets each 5 s tick
 /// costs one parse of just the growing session, not all of them.
+fn set_low_priority() {
+    #[cfg(target_os = "windows")]
+    {
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(h: isize, priority: i32) -> i32;
+        }
+        // THREAD_PRIORITY_BELOW_NORMAL: background work must not starve
+        // VRChat / SteamVR / the GUI on the same CPU.
+        unsafe { SetThreadPriority(GetCurrentThread(), -1); }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        extern "C" { fn nice(inc: i32) -> i32; }
+        unsafe { nice(19); }
+    }
+}
+
 fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayState>>,
                    rx: Receiver<AnalysisRequest>, tx: Sender<AnalysisUpdate>) {
+    set_low_priority();
     let mut analyzer = IncrementalAnalyzer::new(vec!["frame".into(), "gpu".into(), "cpu".into()]);
     if analyzer.load(&cache) {
         if let Some(rep) = analyzer.rep.clone() {
-            let _ = tx.send(AnalysisUpdate { rep: Some(rep), newest: None, elapsed_ms: 0.0,
+            let _ = tx.send(AnalysisUpdate { rep: Some(rep), single: None, newest: None, elapsed_ms: 0.0,
                 pool_len: analyzer.pool.len(), n_sessions: 0 });
         }
     }
@@ -92,10 +112,40 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
         // Coalesce queued requests into one pass; a re-process request
         // wins over plain ticks.
         while let Ok(next) = rx.try_recv() { if next == AnalysisRequest::RebuildAll { req = next; } }
+        if let AnalysisRequest::Single(d) = req {
+            let t0 = Instant::now();
+            let frames = crate::analysis::load_session_frames(&d);
+            let events = load_own_events(&d);
+            if !frames.is_empty() {
+                let rep = crate::analysis::run_analysis(frames.clone(), events.clone(), &crate::analysis::Opts::default());
+                let _ = tx.send(AnalysisUpdate { rep: Some(rep), single: Some(d), newest: None,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    pool_len: analyzer.pool.len(), n_sessions: 1 });
+            }
+            continue;
+        }
         let dirs = session_dirs(&base);
         if dirs.is_empty() { continue; }
         if req == AnalysisRequest::RebuildAll { analyzer.reset(); tails.clear(); }
         let t0 = Instant::now();
+        // First sight of a session: parse frames+events for all new
+        // sessions in parallel (independent files), keep oldest-first
+        // feeding order below.
+        let fresh: Vec<&PathBuf> = dirs.iter().filter(|d| !tails.contains_key(*d)).collect();
+        let mut preloaded: HashMap<PathBuf, (Vec<Frame>, Vec<Event>)> = HashMap::new();
+        if fresh.len() > 1 {
+            let results: Vec<(PathBuf, Vec<Frame>, Vec<Event>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = fresh.iter().map(|d| scope.spawn(move || {
+                    let frames = crate::analysis::load_session_frames(d);
+                    let events = load_own_events(d);
+                    ((*d).clone(), frames, events)
+                })).collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for (d, frames, events) in results {
+                if !frames.is_empty() { preloaded.insert(d, (frames, events)); }
+            }
+        }
         let mut loaded = Vec::new();
         let mut newest: Option<(Vec<Frame>, Vec<Event>)> = None;
         // Feed oldest first: feeding newest first poisons per-user
@@ -118,9 +168,11 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
                     (merged_f, merged_e)
                 }
                 None => {
-                    let frames = crate::analysis::load_session_frames(d);
+                    let Some((frames, events)) = preloaded.remove(d).or_else(|| {
+                        let frames = crate::analysis::load_session_frames(d);
+                        if frames.is_empty() { None } else { Some((frames, load_own_events(d))) }
+                    }) else { continue };
                     if frames.is_empty() { continue; }
-                    let events = load_own_events(d);
                     let last = frames.last().map(|f| f.epoch).unwrap_or(0.0);
                     let tail = SessionTail {
                         frames_off: std::fs::metadata(d.join("frames.csv")).map(|m| m.len()).unwrap_or(0),
@@ -154,7 +206,7 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
             overlay.lock().unwrap().last_rep = Some(r.clone());
             analyzer.save(&cache);
         }
-        let _ = tx.send(AnalysisUpdate { rep, newest, elapsed_ms,
+        let _ = tx.send(AnalysisUpdate { rep, single: None, newest, elapsed_ms,
             pool_len: analyzer.pool.len(), n_sessions: loaded.len() });
     }
 }
@@ -485,11 +537,23 @@ impl App {
         self.debug_log.push(format!("incremental: {} sessions -> {:.0} ms, pool={} pairs (async)",
             upd.n_sessions, upd.elapsed_ms, upd.pool_len));
         if self.debug_log.len() > 30 { self.debug_log.remove(0); }
+        let is_single = upd.single.is_some();
+        if let Some(single) = upd.single.clone() {
+            if self.result_sel > 0 {
+                if let Some(d) = session_dirs(&self.sessions_base()).get(self.result_sel - 1) {
+                    if d == &single {
+                        self.sel_rep = upd.rep.clone();
+                        self.sel_frames = crate::analysis::load_session_frames(&single);
+                        self.sel_events = load_own_events(&single);
+                    }
+                }
+            }
+        }
         if let Some(rep) = upd.rep {
-            self.pooled_rep = Some(rep.clone());
+            if !is_single { self.pooled_rep = Some(rep.clone()); }
             // Pooled live view only: a single-session selection is a
             // snapshot until Refresh, so graphs stay in sync with it.
-            if self.result_sel == 0 { self.sel_rep = Some(rep); }
+            if !is_single && self.result_sel == 0 { self.sel_rep = Some(rep); }
         }
         if self.result_sel == 0 {
             if let Some((frames, events)) = upd.newest {
@@ -632,6 +696,7 @@ impl App {
         let t = ev.ts.as_deref().map(|s| if s.len() >= 19 { s[11..19].to_string() } else { s.to_string() }).unwrap_or_else(|| "?".into());
         let who = ev.name.clone().unwrap_or_default();
         let mut det: Vec<String> = Vec::new();
+        if ev.no_frames { det.push("⚠ no frame data".into()); }
         match ev.kind.as_str() {
             "moderation" => det.push(ev.state.clone().unwrap_or_else(|| "?".into()).to_uppercase()),
             "switch" => det.push(format!("-> {}", ev.avatar.clone().unwrap_or_default())),
@@ -660,24 +725,13 @@ impl App {
     fn refresh_selected(&mut self) {
         let dirs = session_dirs(&self.sessions_base());
         if self.result_sel == 0 {
-            // pooled: last background incremental rep, else full analysis
-            if self.pooled_rep.is_some() {
-                if let Some(r) = self.pooled_rep.clone() { self.sel_rep = Some(r); }
-            } else {
-                self.refresh_results();
-            }
-            if let Some(first) = dirs.first() {
-                self.sel_frames = crate::analysis::load_session_frames(first);
-                self.sel_events = load_own_events(first);
-            }
+            // Pooled view comes from the background incremental worker;
+            // never block the UI thread on a full re-analysis.
+            if let Some(r) = self.pooled_rep.clone() { self.sel_rep = Some(r); }
+            self.schedule_analysis();
         } else if let Some(d) = dirs.get(self.result_sel.wrapping_sub(1)) {
-            let frames = crate::analysis::load_session_frames(d);
-            let events = load_own_events(d);
-            if !frames.is_empty() {
-                let rep = run_analysis(frames.clone(), events.clone(), &Opts::default());
-                self.sel_frames = frames; self.sel_events = events;
-                self.sel_rep = Some(rep);
-            }
+            // Single session: analyze on the worker thread too.
+            let _ = self.analysis_tx.send(AnalysisRequest::Single(d.clone()));
         }
     }
 
@@ -1555,6 +1609,7 @@ impl App {
 }
 
 pub fn run_gui(config: Option<PathBuf>, tab: Option<usize>) {
+    set_low_priority();
     let cfg = crate::io::load_config(config.as_deref());
     let mut app = App::new(cfg, config);
     if let Some(t) = tab { app.tab = t.min(6); }
