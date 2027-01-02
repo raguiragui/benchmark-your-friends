@@ -629,10 +629,11 @@ impl eframe::App for App {
             ui.label(egui::RichText::new(self.tr("avatar show/hide x SteamVR frametimes", "アバター表示/非表示 × SteamVR フレームタイム")).small().color(Color32::from_gray(150)));
             ui.add_space(10.0);
             ui.separator();
-            let nav: [(&str, &str, &str); 7] = [
+            let nav: [(&str, &str, &str); 8] = [
                 ("●", "Record", "記録"), ("▲", "Results", "結果"), ("◈", "Graphs", "グラフ"),
                 ("✎", "Custom Graph", "カスタムグラフ"), ("≡", "Details", "詳細"),
                 ("⚙", "Debug", "デバッグ"), ("★", "Settings", "設定"),
+                ("⧖", "Hitches", "ヒッチ"),
             ];
             for (i, (icon, en, ja)) in nav.iter().enumerate() {
                 if ui.selectable_label(self.tab == i, format!("{icon}  {}", self.tr(en, ja))).clicked() { self.tab = i; }
@@ -674,7 +675,8 @@ impl eframe::App for App {
                 3 => self.ui_custom(ui),
                 4 => self.ui_details(ui),
                 5 => self.ui_debug(ui),
-                _ => self.ui_settings(ui),
+                6 => self.ui_settings(ui),
+                _ => self.ui_hitches(ui),
             }
         });
     }
@@ -1350,6 +1352,70 @@ impl App {
                 }
             }
         }
+    }
+
+    fn ui_hitches(&mut self, ui: &mut egui::Ui) {
+        use crate::parse::hhmmss;
+        ui.heading(self.tr("Hitches (experimental)", "ヒッチ（実験的）"));
+        ui.label(egui::RichText::new(self.tr("Frametime spikes vs a 5 s local baseline, attributed to the nearest show / join / switch within 10 s. Separate from the hide/show pair pool.", "5 秒のローカル基準に対するフレームタイムのスパイクを、10 秒以内の show / join / switch に帰属させたもの。hide/show ペアのプールとは別です。")).small().color(Color32::from_gray(150)));
+        let Some(rep) = self.sel_rep.clone() else { ui.label(self.tr("no data yet", "データがありません")); return; };
+        let attributed = rep.hitches.iter().filter(|h| h.cause_name.is_some()).count();
+        let median_peak = if rep.hitches.is_empty() { 0.0 } else {
+            let mut v: Vec<f64> = rep.hitches.iter().map(|h| h.peak_interval_ms).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let worst_peak = rep.hitches.iter().map(|h| h.peak_interval_ms).fold(0.0f64, f64::max);
+        ui.horizontal_wrapped(|ui| {
+            stat_card(ui, self.tr("HITCHES", "ヒッチ"), &rep.hitches.len().to_string(), "");
+            stat_card(ui, self.tr("ATTRIBUTED", "帰属済み"), &attributed.to_string(), &format!("{}%", if rep.hitches.is_empty() { 0 } else { attributed * 100 / rep.hitches.len() }));
+            stat_card(ui, self.tr("MEDIAN PEAK", "中央値ピーク"), &format!("{median_peak:.1} ms"), "");
+            stat_card(ui, self.tr("WORST PEAK", "最大ピーク"), &format!("{worst_peak:.1} ms"), "");
+        });
+        ui.add_space(6.0);
+        // Per-cause aggregation: kind + name.
+        let mut by_cause: std::collections::HashMap<(String, String), Vec<&crate::analysis::Hitch>> = std::collections::HashMap::new();
+        for h in &rep.hitches {
+            let key = (h.cause_kind.clone().unwrap_or_else(|| "none".into()),
+                       h.cause_name.clone().unwrap_or_else(|| "(no nearby load event)".into()));
+            by_cause.entry(key).or_default().push(h);
+        }
+        let mut groups: Vec<((String, String), Vec<&crate::analysis::Hitch>)> = by_cause.into_iter().collect();
+        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        ui.label(egui::RichText::new(self.tr("By cause", "原因別")).strong());
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::Grid::new("hitches_by_cause").striped(true).show(ui, |ui| {
+                for h in [self.tr("cause", "原因"), self.tr("kind", "種類"), self.tr("hitches", "ヒッチ"), self.tr("worst ms", "最大 ms"), self.tr("median ms", "中央値 ms")] {
+                    ui.label(egui::RichText::new(h).strong().color(Color32::from_gray(170)));
+                }
+                ui.end_row();
+                for ((kind, name), hs) in &groups {
+                    let mut peaks: Vec<f64> = hs.iter().map(|h| h.peak_interval_ms).collect();
+                    peaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let med = if peaks.is_empty() { 0.0 } else { peaks[peaks.len() / 2] };
+                    ui.label(name);
+                    ui.label(kind);
+                    ui.label(hs.len().to_string());
+                    ui.label(format!("{:.1}", peaks.last().copied().unwrap_or(0.0)));
+                    ui.label(format!("{med:.1}"));
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(self.tr("Worst hitches", "最大のヒッチ")).strong());
+        let mut worst: Vec<&crate::analysis::Hitch> = rep.hitches.iter().collect();
+        worst.sort_by(|a, b| b.peak_interval_ms.partial_cmp(&a.peak_interval_ms).unwrap());
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for h in worst.iter().take(50) {
+                let cause = match (&h.cause_kind, &h.cause_name, &h.seconds_after) {
+                    (Some(k), Some(n), Some(dt)) => format!("{k} {n} (+{dt:.1}s)"),
+                    _ => "no nearby load event".into(),
+                };
+                ui.label(format!("{}  {:.1} ms ({}x of {:.1} ms baseline, GPU {:.1} ms, CPU {:.1} ms) — {}",
+                    hhmmss(h.epoch), h.peak_interval_ms, h.ratio, h.baseline_ms, h.peak_gpu_ms, h.peak_cpu_ms, cause));
+            }
+        });
     }
 
     fn ui_details(&mut self, ui: &mut egui::Ui) {
