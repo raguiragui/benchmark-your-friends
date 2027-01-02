@@ -944,6 +944,12 @@ pub fn run_analysis(mut frames: Vec<Frame>, mut events: Vec<Event>, opts: &Opts)
             }
         }
     }
+    // Events logged before the first frame (log backfill) have no
+    // frames to measure against; drop them so they cannot create
+    // intervals/windows with zero usable frames.
+    if let Some(first) = frames.iter().map(|f| f.epoch).reduce(f64::min) {
+        events.retain(|e| e.epoch >= first);
+    }
     let mut frame_epochs: Vec<f64> = frames.iter().map(|f| f.epoch).collect();
     frame_epochs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let last_frame_epoch = frame_epochs.last().copied().unwrap_or(0.0);

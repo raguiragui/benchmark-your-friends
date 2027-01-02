@@ -222,6 +222,7 @@ pub struct LogTailer {
     pub path: Option<PathBuf>,
     dir: Option<PathBuf>,
     offset: u64,
+    started: bool,
     tz: f64,
     pub last_event_epoch: f64,
 }
@@ -230,7 +231,7 @@ impl LogTailer {
     pub fn new(dir: Option<PathBuf>, file: Option<PathBuf>, tz: f64) -> Self {
         let dir = dir.or_else(detect_vrchat_log_dir);
         let path = file.or_else(|| dir.as_ref().and_then(|d| newest_log_file(d)));
-        LogTailer { path, dir, offset: 0, tz, last_event_epoch: 0.0 }
+        LogTailer { path, dir, offset: 0, started: false, tz, last_event_epoch: 0.0 }
     }
 
     pub fn poll(&mut self) -> Vec<Event> {
@@ -259,6 +260,15 @@ impl LogTailer {
         let Some(path) = self.path.clone() else { return vec![] };
         let mut f = match File::open(&path) { Ok(f) => f, Err(_) => return vec![] };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if !self.started {
+            // Start at the end: only events logged after recording starts
+            // have frames to measure against. Reading the whole log
+            // backfilled show/hides from before OpenVR connected, which
+            // produced sessions full of pairs with no frames at all.
+            self.started = true;
+            self.offset = len;
+            return vec![];
+        }
         if len < self.offset { self.offset = 0; }
         if len == self.offset { return vec![]; }
         if f.seek(SeekFrom::Start(self.offset)).is_err() { return vec![]; }
