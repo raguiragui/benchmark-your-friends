@@ -19,7 +19,7 @@ pub struct App {
     cfg_path: Option<PathBuf>,
     rec: Option<Arc<Mutex<Recorder>>>,
     overlay_state: Arc<Mutex<OverlayState>>,
-    analysis_tx: Sender<()>,
+    analysis_tx: Sender<AnalysisRequest>,
     analysis_rx: Receiver<AnalysisUpdate>,
     analysis_pending: bool,
     pooled_rep: Option<Rep>,
@@ -51,6 +51,7 @@ pub struct App {
     custom_prop: usize,
     custom_kind: usize,
     purge_confirm: bool,
+    reprocess_confirm: bool,
     save_graph_pending: Option<(egui::Rect, PathBuf)>,
 }
 
@@ -63,10 +64,16 @@ struct AnalysisUpdate {
     n_sessions: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum AnalysisRequest { Tick, RebuildAll }
+
 /// Background analysis worker: owns the IncrementalAnalyzer so loading
 /// session CSVs, bench_pairs and aggregation never block the UI thread.
+/// Sessions are re-parsed only when their files changed since the last
+/// pass (size/mtime signature), so on large data sets each 5 s tick
+/// costs one parse of just the growing session, not all of them.
 fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayState>>,
-                   rx: Receiver<()>, tx: Sender<AnalysisUpdate>) {
+                   rx: Receiver<AnalysisRequest>, tx: Sender<AnalysisUpdate>) {
     let mut analyzer = IncrementalAnalyzer::new(vec!["frame".into(), "gpu".into(), "cpu".into()]);
     if analyzer.load(&cache) {
         if let Some(rep) = analyzer.rep.clone() {
@@ -74,9 +81,14 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
                 pool_len: analyzer.pool.len(), n_sessions: 0 });
         }
     }
-    while rx.recv().is_ok() {
+    let mut seen: HashMap<PathBuf, (u64, u64, std::time::SystemTime, std::time::SystemTime)> = HashMap::new();
+    while let Ok(mut req) = rx.recv() {
+        // Coalesce queued requests into one pass; a re-process request
+        // wins over plain ticks.
+        while let Ok(next) = rx.try_recv() { if next == AnalysisRequest::RebuildAll { req = next; } }
         let dirs = session_dirs(&base);
         if dirs.is_empty() { continue; }
+        if req == AnalysisRequest::RebuildAll { analyzer.reset(); seen.clear(); }
         let t0 = Instant::now();
         let mut loaded = Vec::new();
         let mut newest: Option<(Vec<Frame>, Vec<Event>)> = None;
@@ -84,19 +96,31 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
         // watermarks with recent epochs, so older sessions' events
         // look already-seen and never get analyzed.
         for d in dirs.iter().rev() {
+            let sig = [d.join("frames.csv"), d.join("events.jsonl")].iter().map(|p| {
+                std::fs::metadata(p).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None))
+            }).collect::<Vec<_>>();
+            let sig_key = (sig[0].0, sig[1].0, sig[0].1.unwrap_or(std::time::UNIX_EPOCH), sig[1].1.unwrap_or(std::time::UNIX_EPOCH));
+            if seen.get(d) == Some(&sig_key) { continue; }
+            seen.insert(d.clone(), sig_key);
             let frames = crate::analysis::load_session_frames(d);
             let events = load_own_events(d);
             if frames.is_empty() { continue; }
             if d == &dirs[0] { newest = Some((frames.clone(), events.clone())); }
             loaded.push((frames, events, Some(d.clone())));
         }
-        if loaded.is_empty() { continue; }
+        if loaded.is_empty() { continue; } // nothing changed: no re-feed, no re-save
         let mut rep = None;
         for (frames, events, sess) in &loaded {
             rep = analyzer.feed(frames, events, sess.as_deref()).map(|r| r.clone());
         }
         if analyzer.needs_full {
-            if let Some(r) = analyzer.full_rebuild_all(&loaded) { rep = Some(r.clone()); }
+            // A pair straddling the previous watermark needs every session
+            // again, not just the changed ones.
+            let all: Vec<_> = dirs.iter().rev().filter_map(|d| {
+                let frames = crate::analysis::load_session_frames(d);
+                if frames.is_empty() { None } else { Some((frames, load_own_events(d), Some(d.clone()))) }
+            }).collect();
+            if let Some(r) = analyzer.full_rebuild_all(&all) { rep = Some(r.clone()); }
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(r) = &rep {
@@ -323,7 +347,7 @@ impl App {
         let cache_path = steamvr::app_dir().join("analysis_cache.json");
         let sessions_base = cfg_str(&cfg, "out_dir").map(PathBuf::from)
             .unwrap_or_else(crate::io::default_sessions_dir);
-        let (analysis_tx, analysis_rx) = mpsc::channel::<()>();
+        let (analysis_tx, analysis_rx) = mpsc::channel::<AnalysisRequest>();
         let (upd_tx, upd_rx) = mpsc::channel::<AnalysisUpdate>();
         {
             let overlay = overlay_state.clone();
@@ -351,7 +375,7 @@ impl App {
             last_inc_time: None, last_full_time: None,
             debug_log: vec![], status_msg: "ready".into(), details_query: String::new(),
             result_sel: 0, detail_selected: None, log_text: String::new(), probe_text: String::new(),
-            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, save_graph_pending: None,
+            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, reprocess_confirm: false, save_graph_pending: None,
         };
         // in-headset overlay: opt-in setting, off by default
         if app.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -417,8 +441,13 @@ impl App {
     fn schedule_analysis(&mut self) {
         if !self.analysis_pending {
             self.analysis_pending = true;
-            let _ = self.analysis_tx.send(());
+            let _ = self.analysis_tx.send(AnalysisRequest::Tick);
         }
+    }
+    fn schedule_reprocess_all(&mut self) {
+        // Force a rebuild even if a tick is already queued: the worker
+        // coalesces and lets RebuildAll win.
+        let _ = self.analysis_tx.send(AnalysisRequest::RebuildAll);
     }
 
     fn apply_analysis_update(&mut self, upd: AnalysisUpdate) {
@@ -1440,6 +1469,24 @@ impl App {
                 if ui.button(self.tr("Uninstall...", "アンインストール...")).clicked() { self.status_msg = crate::steamvr::uninstall_all(None).join(" | "); }
             });
             ui.label(egui::RichText::new(self.tr("Install registers the app with SteamVR (autostart); Uninstall removes it. Your recorded data (sessions/ and analysis_cache.json) is left in place.", "インストールで SteamVR に登録（自動起動）します。アンインストールで削除します。録画データ（sessions/ と analysis_cache.json）は残ります。")).small().color(Color32::from_gray(150)));
+            ui.add_space(4.0);
+            if !self.reprocess_confirm {
+                let mut btn = egui::Button::new(egui::RichText::new(self.tr("Re-process all data...", "すべて再処理...")).strong().color(Color32::WHITE));
+                btn = btn.fill(Color32::from_rgb(190, 40, 40));
+                if ui.add(btn).clicked() { self.reprocess_confirm = true; }
+            } else {
+                ui.label(egui::RichText::new(self.tr("Re-process ALL data from scratch? This discards the cached analysis and re-runs everything — may be slow on large data sets.", "すべてのデータを最初から再処理しますか？キャッシュされた分析を破棄し、すべて再実行します — 大きなデータセットでは時間がかかる場合があります。")).color(Color32::from_rgb(230, 120, 120)));
+                ui.horizontal(|ui| {
+                    let mut yes = egui::Button::new(egui::RichText::new(self.tr("Yes, re-process all", "はい、すべて再処理")).strong().color(Color32::WHITE));
+                    yes = yes.fill(Color32::from_rgb(190, 40, 40));
+                    if ui.add(yes).clicked() {
+                        self.reprocess_confirm = false;
+                        self.schedule_reprocess_all();
+                        self.status_msg = self.tr("re-processing all data (may be slow)…", "すべてのデータを再処理中（時間がかかる場合があります）…").into();
+                    }
+                    if ui.button(self.tr("Cancel", "キャンセル")).clicked() { self.reprocess_confirm = false; }
+                });
+            }
             ui.add_space(4.0);
             if !self.purge_confirm {
                 let mut btn = egui::Button::new(egui::RichText::new(self.tr("Purge data...", "データを削除...")).strong().color(Color32::WHITE));

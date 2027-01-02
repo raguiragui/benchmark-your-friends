@@ -286,6 +286,7 @@ fn bench_pairs(
         i < ts.len() && ts[i] <= hi
     };
 
+    let a_epochs: Vec<f64> = switch_events.iter().map(|(t, _)| *t).collect();
     let mut pairs = Vec::new();
     for k in 0..ivs.len().saturating_sub(1) {
         let (s1, e1, st1) = &ivs[k];
@@ -342,7 +343,6 @@ fn bench_pairs(
         if any_in(camera_times, span_lo, span_hi) {
             pairs.push(skip("camera toggle inside window")); continue;
         }
-        let a_epochs: Vec<f64> = switch_events.iter().map(|(t, _)| *t).collect();
         let lo_i = a_epochs.partition_point(|&x| x < show_lo);
         let hi_i = a_epochs.partition_point(|&x| x <= show_hi);
         let prior_avatar = if lo_i > 0 { Some(switch_events[lo_i - 1].1.clone()) } else { None };
@@ -425,6 +425,7 @@ fn bench_leave_pairs(
         let i = ts.partition_point(|&x| x < lo);
         i < ts.len() && ts[i] <= hi
     };
+    let a_epochs: Vec<f64> = switch_events.iter().map(|(t, _)| *t).collect();
     let mut pairs = Vec::new();
     for &b in leave_epochs {
         let (show_win, hide_win) = if opts.fixed_window > 0.0 {
@@ -461,7 +462,6 @@ fn bench_leave_pairs(
         if any_in(camera_times, span_lo, span_hi) {
             pairs.push(skip("camera toggle inside window")); continue;
         }
-        let a_epochs: Vec<f64> = switch_events.iter().map(|(t, _)| *t).collect();
         let lo_i = a_epochs.partition_point(|&x| x < show_lo);
         let hi_i = a_epochs.partition_point(|&x| x <= show_hi);
         let prior_avatar = if lo_i > 0 { Some(switch_events[lo_i - 1].1.clone()) } else { None };
@@ -887,13 +887,19 @@ pub fn world_background(
     frames: &[Frame], events: &[Event], metrics: &[(String, String)],
     settle: f64, last_epoch: f64,
 ) -> Vec<(f64, f64, BTreeMap<String, f64>)> {
-    let mod_times: Vec<f64> = events.iter().filter(|e| e.kind == "moderation").map(|e| e.epoch).collect();
+    let mut mod_times: Vec<f64> = events.iter().filter(|e| e.kind == "moderation").map(|e| e.epoch).collect();
+    mod_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let epochs: Vec<f64> = frames.iter().map(|f| f.epoch).collect();
     world_segments(events, last_epoch).into_iter().map(|(lo, hi)| {
         let mut sigmas: BTreeMap<String, f64> = BTreeMap::new();
+        let (fi, fj) = (epochs.partition_point(|&x| x < lo), epochs.partition_point(|&x| x <= hi));
         for (mname, mkey) in metrics {
-            let vals: Vec<f64> = frames.iter()
-                .filter(|f| f.epoch >= lo && f.epoch <= hi
-                    && mod_times.iter().all(|&t| (f.epoch - t).abs() >= settle))
+            let vals: Vec<f64> = frames[fi..fj].iter()
+                .filter(|f| {
+                    let i = mod_times.partition_point(|&x| x <= f.epoch);
+                    (i == 0 || f.epoch - mod_times[i - 1] >= settle)
+                        && (i >= mod_times.len() || mod_times[i] - f.epoch >= settle)
+                })
                 .filter_map(|f| f.get(mkey)).collect();
             if vals.len() >= 20 {
                 let m = med(&vals);
@@ -946,15 +952,15 @@ pub fn run_analysis(mut frames: Vec<Frame>, mut events: Vec<Event>, opts: &Opts)
     for e in &events {
         if e.kind == "moderation" { *counts.entry(ukey(e)).or_default() += 1; }
     }
-    let mut users: Vec<String> = counts.iter().filter(|(_, &n)| n >= 2).map(|(u, _)| u.clone()).collect();
+    let mut user_set: HashSet<String> = counts.iter().filter(|(_, &n)| n >= 2).map(|(u, _)| u.clone()).collect();
     // Users who only ever leave/join/switch (no moderation toggles)
     // still give a pre/post-boundary delta sample.
     for e in &events {
         if e.kind == "left" || e.kind == "joined" || e.kind == "switch" {
-            let u = ukey(e);
-            if !users.contains(&u) { users.push(u); }
+            user_set.insert(ukey(e));
         }
     }
+    let mut users: Vec<String> = user_set.into_iter().collect();
     users.sort();
     let mut all_event_times: HashMap<String, Vec<f64>> = HashMap::new();
     for e in &events {
@@ -981,9 +987,8 @@ pub fn run_analysis(mut frames: Vec<Frame>, mut events: Vec<Event>, opts: &Opts)
     let mut results: Vec<(String, Vec<Pair>)> = Vec::new();
     for u in &users {
         let ivs = intervals.get(u).cloned().unwrap_or_default();
-        let other_times: Vec<f64> = sorted_all.iter().copied()
-            .filter(|t| !all_event_times.get(u).map_or(false, |ts| ts.contains(t)))
-            .collect();
+        let own: HashSet<u64> = all_event_times.get(u).map(|ts| ts.iter().map(|t| t.to_bits()).collect()).unwrap_or_default();
+        let other_times: Vec<f64> = sorted_all.iter().copied().filter(|t| !own.contains(&t.to_bits())).collect();
         let mut pairs = bench_pairs(&frames, &frame_epochs, &ivs, opts, &sorted_all,
                                 &other_times, &jl_times, &world_times, &camera_times,
                                 switch_by_user.get(u).map(|v| v.as_slice()).unwrap_or(&[]),
@@ -1310,7 +1315,6 @@ pub fn load_session_frames(session_dir: &std::path::Path) -> Vec<Frame> {
             }
         }
     }
-    out.sort_by(|a, b| a.epoch.partial_cmp(&b.epoch).unwrap());
     out
 }
 
