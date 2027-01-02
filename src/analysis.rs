@@ -987,10 +987,12 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
                 .map(|(n, _)| n)
         } else { None }
     };
+    // The running user's own loads (join / switch / show) are their
+    // own avatar, not another player's load.
     let mut loads: Vec<&Event> = events.iter().filter(|e| match e.kind.as_str() {
-        "switch" => true,
-        "joined" => self_name.as_deref() != Some(e.name.as_deref().unwrap_or("")),
-        "moderation" => e.state.as_deref() == Some("show"),
+        "switch" | "joined" => self_name.as_deref() != Some(e.name.as_deref().unwrap_or("")),
+        "moderation" => e.state.as_deref() == Some("show")
+            && self_name.as_deref() != Some(e.name.as_deref().unwrap_or("")),
         _ => false,
     }).collect();
     loads.sort_by(|a, b| a.epoch.partial_cmp(&b.epoch).unwrap());
