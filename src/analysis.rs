@@ -985,7 +985,15 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
             counts.into_iter().max_by_key(|(_, c)| *c)
                 .filter(|(_, c)| *c as f64 >= 0.9 * enters.len() as f64)
                 .map(|(n, _)| n)
-        } else { None }
+        } else {
+            // Slice feeds may contain < 2 world enters: fall back to the
+            // most frequent joined name in this slice.
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for e in events.iter().filter(|e| e.kind == "joined") {
+                if let Some(n) = &e.name { *counts.entry(n.clone()).or_default() += 1; }
+            }
+            counts.into_iter().max_by_key(|(_, c)| *c).filter(|(_, c)| *c >= 2).map(|(n, _)| n)
+        }
     };
     // The running user's own loads (join / switch / show) are their
     // own avatar, not another player's load.
@@ -1360,7 +1368,7 @@ impl IncrementalAnalyzer {
     }
     pub fn save(&self, path: &std::path::Path) {
         let data = serde_json::json!({
-            "version": 6,
+            "version": 7,
             "name_map": self.name_map,
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
@@ -1381,7 +1389,7 @@ impl IncrementalAnalyzer {
     pub fn load(&mut self, path: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        if data.get("version").and_then(|v| v.as_u64()) != Some(6) { return false; } // v5: self-user join filter
+        if data.get("version").and_then(|v| v.as_u64()) != Some(7) { return false; } // v5: self-user join filter
         if let Some(w) = data.get("watermarks").and_then(|v| v.as_object()) {
             self.watermarks = w.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
         }
