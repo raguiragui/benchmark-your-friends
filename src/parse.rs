@@ -285,11 +285,26 @@ impl LogTailer {
 }
 
 pub fn load_own_events(session_dir: &Path) -> Vec<Event> {
-    let path = session_dir.join("events.jsonl");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    text.lines().filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Event>(l).ok())
-        .collect()
+    let (events, _) = load_own_events_from(&session_dir.join("events.jsonl"), 0);
+    events
+}
+
+/// Like load_own_events, but reads only bytes appended since `offset`,
+/// returning the new offset after the last complete line.
+pub fn load_own_events_from(path: &Path, offset: u64) -> (Vec<Event>, u64) {
+    let mut out = Vec::new();
+    let Ok(mut file) = std::fs::File::open(path) else { return (out, offset) };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(offset);
+    if offset > len { return (out, 0); }
+    use std::io::{Read, Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(offset)).is_err() { return (out, offset); }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() { return (out, offset); }
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else { return (out, offset) };
+    let text = String::from_utf8_lossy(&buf[..=last_nl]);
+    out.extend(text.lines().filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Event>(l).ok()));
+    (out, offset + (last_nl + 1) as u64)
 }
 
 pub fn clean_uid(uid: &str) -> String {

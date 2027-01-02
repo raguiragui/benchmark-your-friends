@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, Rect, Sense};
 use crate::analysis::{self, IncrementalAnalyzer, Rep, run_analysis, Opts, Frame};
 use crate::io::{self, cfg_str, load_config, save_config, session_dirs};
 use crate::overlay::{self, OverlayState};
-use crate::parse::{self, Event, load_own_events, now_epoch};
+use crate::parse::{self, Event, load_own_events, load_own_events_from, now_epoch};
 use crate::recorder::Recorder;
 use crate::steamvr;
 use crate::{Cli, Cmd};
@@ -81,14 +81,20 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
                 pool_len: analyzer.pool.len(), n_sessions: 0 });
         }
     }
-    let mut seen: HashMap<PathBuf, (u64, u64, std::time::SystemTime, std::time::SystemTime)> = HashMap::new();
+    // Per-session rolling tail: parsing is bitewise, not session-wide.
+    // Each tick reads only bytes appended since the last pass, plus a
+    // 60 s overlap so pairs straddling the previous watermark still
+    // have their hide/show windows. A 36 h session costs one tail
+    // parse per tick, not a full re-read.
+    struct SessionTail { frames_off: u64, events_off: u64, tail_frames: Vec<Frame>, tail_events: Vec<Event> }
+    let mut tails: HashMap<PathBuf, SessionTail> = HashMap::new();
     while let Ok(mut req) = rx.recv() {
         // Coalesce queued requests into one pass; a re-process request
         // wins over plain ticks.
         while let Ok(next) = rx.try_recv() { if next == AnalysisRequest::RebuildAll { req = next; } }
         let dirs = session_dirs(&base);
         if dirs.is_empty() { continue; }
-        if req == AnalysisRequest::RebuildAll { analyzer.reset(); seen.clear(); }
+        if req == AnalysisRequest::RebuildAll { analyzer.reset(); tails.clear(); }
         let t0 = Instant::now();
         let mut loaded = Vec::new();
         let mut newest: Option<(Vec<Frame>, Vec<Event>)> = None;
@@ -96,15 +102,36 @@ fn analysis_worker(base: PathBuf, cache: PathBuf, overlay: Arc<Mutex<OverlayStat
         // watermarks with recent epochs, so older sessions' events
         // look already-seen and never get analyzed.
         for d in dirs.iter().rev() {
-            let sig = [d.join("frames.csv"), d.join("events.jsonl")].iter().map(|p| {
-                std::fs::metadata(p).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None))
-            }).collect::<Vec<_>>();
-            let sig_key = (sig[0].0, sig[1].0, sig[0].1.unwrap_or(std::time::UNIX_EPOCH), sig[1].1.unwrap_or(std::time::UNIX_EPOCH));
-            if seen.get(d) == Some(&sig_key) { continue; }
-            seen.insert(d.clone(), sig_key);
-            let frames = crate::analysis::load_session_frames(d);
-            let events = load_own_events(d);
-            if frames.is_empty() { continue; }
+            let (frames, events) = match tails.get_mut(d) {
+                Some(t) => {
+                    let (new_f, fo) = crate::analysis::load_session_frames_from(&d.join("frames.csv"), t.frames_off);
+                    let (new_e, eo) = load_own_events_from(&d.join("events.jsonl"), t.events_off);
+                    if new_f.is_empty() && new_e.is_empty() { continue; }
+                    t.frames_off = fo; t.events_off = eo;
+                    let mut merged_f = std::mem::take(&mut t.tail_frames);
+                    merged_f.extend(new_f);
+                    let mut merged_e = std::mem::take(&mut t.tail_events);
+                    merged_e.extend(new_e);
+                    let last = merged_f.last().map(|f| f.epoch).unwrap_or(0.0);
+                    t.tail_frames = merged_f.iter().filter(|f| f.epoch >= last - 60.0).cloned().collect();
+                    t.tail_events = merged_e.iter().filter(|e| e.epoch >= last - 60.0).cloned().collect();
+                    (merged_f, merged_e)
+                }
+                None => {
+                    let frames = crate::analysis::load_session_frames(d);
+                    if frames.is_empty() { continue; }
+                    let events = load_own_events(d);
+                    let last = frames.last().map(|f| f.epoch).unwrap_or(0.0);
+                    let tail = SessionTail {
+                        frames_off: std::fs::metadata(d.join("frames.csv")).map(|m| m.len()).unwrap_or(0),
+                        events_off: std::fs::metadata(d.join("events.jsonl")).map(|m| m.len()).unwrap_or(0),
+                        tail_frames: frames.iter().filter(|f| f.epoch >= last - 60.0).cloned().collect(),
+                        tail_events: events.iter().filter(|e| e.epoch >= last - 60.0).cloned().collect(),
+                    };
+                    tails.insert(d.clone(), tail);
+                    (frames, events)
+                }
+            };
             if d == &dirs[0] { newest = Some((frames.clone(), events.clone())); }
             loaded.push((frames, events, Some(d.clone())));
         }

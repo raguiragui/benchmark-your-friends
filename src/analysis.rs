@@ -1298,24 +1298,40 @@ impl IncrementalAnalyzer {
 }
 
 pub fn load_session_frames(session_dir: &std::path::Path) -> Vec<Frame> {
-    let path = session_dir.join("frames.csv");
+    let (frames, _) = load_session_frames_from(&session_dir.join("frames.csv"), 0);
+    frames
+}
+
+/// Parse only bytes appended since `offset`. Returns the new offset
+/// after the last *complete* line, so a half-written line is retried
+/// next pass. The header (first line) is skipped when offset == 0.
+pub fn load_session_frames_from(path: &std::path::Path, offset: u64) -> (Vec<Frame>, u64) {
     let mut out = Vec::new();
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        for (i, line) in content.lines().enumerate() {
-            if i == 0 || line.trim().is_empty() { continue; }
-            let cells: Vec<&str> = line.split(',').collect();
-            let get = |idx: usize| -> Option<f64> { cells.get(idx).and_then(|s| s.parse().ok()) };
-            if let Some(epoch) = get(2) {
-                out.push(Frame {
-                    epoch, frame_ms: get(3), interval_ms: get(4),
-                    app_gpu_ms: get(5), app_render_ms: get(6),
-                    app_span_ms: get(7), total_gpu_ms: get(8),
-                    comp_gpu_ms: get(9), comp_cpu_ms: get(10), ..Default::default()
-                });
-            }
+    let Ok(mut file) = std::fs::File::open(path) else { return (out, offset) };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(offset);
+    if offset > len { return (out, 0); }
+    use std::io::{Read, Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(offset)).is_err() { return (out, offset); }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() { return (out, offset); }
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else { return (out, offset) };
+    let complete = &buf[..=last_nl];
+    let text = String::from_utf8_lossy(complete);
+    for (i, line) in text.lines().enumerate() {
+        if offset == 0 && i == 0 { continue; } // header
+        if line.trim().is_empty() { continue; }
+        let cells: Vec<&str> = line.split(',').collect();
+        let get = |idx: usize| -> Option<f64> { cells.get(idx).and_then(|s| s.parse().ok()) };
+        if let Some(epoch) = get(2) {
+            out.push(Frame {
+                epoch, frame_ms: get(3), interval_ms: get(4),
+                app_gpu_ms: get(5), app_render_ms: get(6),
+                app_span_ms: get(7), total_gpu_ms: get(8),
+                comp_gpu_ms: get(9), comp_cpu_ms: get(10), ..Default::default()
+            });
         }
     }
-    out
+    (out, offset + (last_nl + 1) as u64)
 }
 
 pub fn cmd_analyze(cli: Cli) -> i32 {
