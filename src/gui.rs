@@ -52,6 +52,8 @@ pub struct App {
     custom_kind: usize,
     purge_confirm: bool,
     reprocess_confirm: bool,
+    hitch_sort: Option<usize>,
+    hitch_sort_desc: bool,
     save_graph_pending: Option<(egui::Rect, PathBuf)>,
 }
 
@@ -454,7 +456,7 @@ impl App {
             last_inc_time: None, last_full_time: None,
             debug_log: vec![], status_msg: "ready".into(), details_query: String::new(),
             result_sel: 0, detail_selected: None, log_text: String::new(), probe_text: String::new(),
-            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, reprocess_confirm: false, save_graph_pending: None,
+            custom_topx: 10, custom_prop: 1, custom_kind: 0, purge_confirm: false, reprocess_confirm: false, hitch_sort: None, hitch_sort_desc: true, save_graph_pending: None,
         };
         // in-headset overlay: opt-in setting, off by default
         if app.cfg.get("overlay_enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1384,12 +1386,35 @@ impl App {
             by_cause.entry((kind.clone(), display)).or_default().push(h);
         }
         let mut groups: Vec<((String, String), Vec<&crate::analysis::Hitch>)> = by_cause.into_iter().collect();
-        groups.sort_by(|a, b| a.0.1.cmp(&b.0.1).then_with(|| a.0.0.cmp(&b.0.0)));
+        // Precompute sort keys: display, kind, count, worst, median.
+        let key_of = |g: &((String, String), Vec<&crate::analysis::Hitch>)| -> (String, String, usize, f64, f64) {
+            let mut peaks: Vec<f64> = g.1.iter().map(|h| h.peak_interval_ms).collect();
+            peaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = if peaks.is_empty() { 0.0 } else { peaks[peaks.len() / 2] };
+            (g.0.1.clone(), g.0.0.clone(), g.1.len(), peaks.last().copied().unwrap_or(0.0), med)
+        };
+        let col = self.hitch_sort.unwrap_or(0);
+        let desc = self.hitch_sort_desc;
+        groups.sort_by(|a, b| {
+            let (ka, kb) = (key_of(a), key_of(b));
+            let ord = match col {
+                1 => ka.1.cmp(&kb.1),
+                2 => ka.2.cmp(&kb.2),
+                3 => ka.3.partial_cmp(&kb.3).unwrap_or(std::cmp::Ordering::Equal),
+                4 => ka.4.partial_cmp(&kb.4).unwrap_or(std::cmp::Ordering::Equal),
+                _ => ka.0.cmp(&kb.0).then_with(|| ka.1.cmp(&kb.1)),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
         ui.label(egui::RichText::new(self.tr("By cause", "原因別")).strong());
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             egui::Grid::new("hitches_by_cause").striped(true).show(ui, |ui| {
-                for h in [self.tr("Username - Avatar", "ユーザー名 - アバター"), self.tr("kind", "種類"), self.tr("hitches", "ヒッチ"), self.tr("worst ms", "最大 ms"), self.tr("median ms", "中央値 ms")] {
-                    ui.label(egui::RichText::new(h).strong().color(Color32::from_gray(170)));
+                for (ci, h) in [self.tr("Username - Avatar", "ユーザー名 - アバター"), self.tr("kind", "種類"), self.tr("hitches", "ヒッチ"), self.tr("worst ms", "最大 ms"), self.tr("median ms", "中央値 ms")].iter().enumerate() {
+                    let arrow = if self.hitch_sort == Some(ci) { if self.hitch_sort_desc { " ▼" } else { " ▲" } } else { "" };
+                    if ui.selectable_label(self.hitch_sort == Some(ci), egui::RichText::new(format!("{h}{arrow}")).strong().color(Color32::from_gray(170))).clicked() {
+                        if self.hitch_sort == Some(ci) { self.hitch_sort_desc = !self.hitch_sort_desc; }
+                        else { self.hitch_sort = Some(ci); self.hitch_sort_desc = ci != 0; }
+                    }
                 }
                 ui.end_row();
                 for ((kind, display), hs) in &groups {
