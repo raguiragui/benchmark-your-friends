@@ -1391,6 +1391,24 @@ impl App {
             });
           });
         });
+        // Experimental hitches: frametime spikes attributed to nearby
+        // load events (show / join / switch). Separate from the pair pool.
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let attributed = rep.hitches.iter().filter(|h| h.cause_name.is_some()).count();
+            ui.label(egui::RichText::new(self.tr("Hitches (experimental)", "ヒッチ（実験的）")).strong());
+            ui.label(egui::RichText::new(format!("{} hitches, {} attributed to a load event within 10 s", rep.hitches.len(), attributed)).small().color(Color32::from_gray(150)));
+            let mut worst: Vec<&crate::analysis::Hitch> = rep.hitches.iter().collect();
+            worst.sort_by(|a, b| b.peak_interval_ms.partial_cmp(&a.peak_interval_ms).unwrap());
+            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                for h in worst.iter().take(20) {
+                    let cause = match (&h.cause_kind, &h.cause_name, &h.seconds_after) {
+                        (Some(k), Some(n), Some(dt)) => format!("{k} {n} (+{dt:.1}s)"),
+                        _ => "no nearby load event".into(),
+                    };
+                    ui.label(format!("{:.1} ms ({}x baseline, GPU {:.1} ms) — {}", h.peak_interval_ms, h.ratio, h.peak_gpu_ms, cause));
+                }
+            });
+        });
         // selected avatar detail pane
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new(self.tr("selected avatar", "選択したアバター")).strong());
@@ -1418,6 +1436,11 @@ impl App {
                 m, r.delta(m), r.weighted.get(m).copied().unwrap_or(0.0),
                 r.agree.get(m).copied().unwrap_or(0.0), r.h2s.get(m), r.s2h.get(m),
                 r.world_snr.get(m), r.world_sigma.get(m)));
+        }
+        let hitch_n = rep.hitches.iter().filter(|h| h.cause_name.as_deref() == Some(r.worn_by.as_str())
+            || h.cause_avatar.as_deref() == Some(r.avatar_name.as_str())).count();
+        if hitch_n > 0 {
+            lines.push(format!("hitches attributed to this avatar (experimental): {hitch_n}"));
         }
         lines.push(String::new());
         lines.push("pairs (all sessions pooled):".into());

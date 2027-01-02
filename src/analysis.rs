@@ -201,7 +201,7 @@ pub struct Rep {
     pub results: Vec<(String, Vec<Pair>)>,
     pub rows: Vec<Row>,
     pub steady: Vec<SteadyRow>,
-    pub hitches: Vec<serde_json::Value>,
+    pub hitches: Vec<Hitch>,
     pub metrics: Vec<(String, String)>,
     pub stats: serde_json::Value,
 }
@@ -926,6 +926,86 @@ pub fn world_background(
     }).collect()
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Hitch {
+    pub epoch: f64,               // first frame of the hitch
+    pub peak_interval_ms: f64,
+    pub peak_gpu_ms: f64,
+    pub peak_cpu_ms: f64,         // app_render_ms at the peak frame
+    pub baseline_ms: f64,         // median interval over preceding 5 s (excluding 0.5 s)
+    pub ratio: f64,               // peak_interval / baseline
+    #[serde(default)]
+    pub cause_kind: Option<String>, // "show" | "joined" | "switch"
+    #[serde(default)]
+    pub cause_name: Option<String>,
+    #[serde(default)]
+    pub cause_avatar: Option<String>,
+    #[serde(default)]
+    pub seconds_after: Option<f64>, // hitch epoch - cause epoch
+}
+
+/// Experimental: frametime hitches from existing frame data only.
+/// A hitch is a frame with interval >= 25 ms and >= 3x the local
+/// baseline (median interval over the preceding 5 s, excluding the
+/// last 0.5 s). Consecutive hitch frames within 0.5 s merge into one.
+/// Attribution: the nearest preceding load event (show / join /
+/// switch) within a 10 s load window. Texture decompression and
+/// shader compile usually land a few seconds after the event, so
+/// this is deliberately loose -- a weak, passive signal.
+pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
+    if frames.is_empty() { return vec![]; }
+    let epochs: Vec<f64> = frames.iter().map(|f| f.epoch).collect();
+    // Baseline on a 1 s grid: median interval in [t-5, t-0.5].
+    let mut grid: Vec<(f64, f64)> = Vec::new();
+    let mut t = epochs.first().copied().unwrap_or(0.0);
+    while t <= epochs.last().copied().unwrap_or(0.0) {
+        let (i, j) = (epochs.partition_point(|&x| x < t - 5.0), epochs.partition_point(|&x| x <= t - 0.5));
+        if j > i {
+            let vals: Vec<f64> = frames[i..j].iter().filter_map(|f| f.interval_ms).collect();
+            if !vals.is_empty() { grid.push((t, med(&vals))); }
+        }
+        t += 1.0;
+    }
+    let mut loads: Vec<&Event> = events.iter().filter(|e| match e.kind.as_str() {
+        "switch" => true,
+        "joined" => true,
+        "moderation" => e.state.as_deref() == Some("show"),
+        _ => false,
+    }).collect();
+    loads.sort_by(|a, b| a.epoch.partial_cmp(&b.epoch).unwrap());
+    let mut out: Vec<Hitch> = Vec::new();
+    let mut i = 0;
+    while i < frames.len() {
+        let Some(iv) = frames[i].interval_ms else { i += 1; continue; };
+        let gi = grid.partition_point(|(gt, _)| *gt <= frames[i].epoch);
+        let Some((_, baseline)) = gi.checked_sub(1).and_then(|k| grid.get(k)) else { i += 1; continue; };
+        if *baseline <= 0.0 || iv < 25.0 || iv < 3.0 * *baseline { i += 1; continue; }
+        // Merge consecutive hitch frames within 0.5 s into one hitch.
+        let mut peak = frames[i].clone();
+        let mut j = i;
+        while j + 1 < frames.len() && frames[j + 1].epoch - frames[i].epoch <= 0.5 {
+            j += 1;
+            if let Some(iv2) = frames[j].interval_ms {
+                if iv2 > peak.interval_ms.unwrap_or(0.0) { peak = frames[j].clone(); }
+            }
+        }
+        let cause = loads.iter().rev().find(|e| frames[i].epoch - e.epoch <= 10.0 && e.epoch <= frames[i].epoch + 0.5);
+        out.push(Hitch {
+            epoch: frames[i].epoch,
+            peak_interval_ms: peak.interval_ms.unwrap_or(0.0),
+            peak_gpu_ms: peak.app_gpu_ms.unwrap_or(0.0),
+            peak_cpu_ms: peak.app_render_ms.unwrap_or(0.0),
+            baseline_ms: *baseline, ratio: peak.interval_ms.unwrap_or(0.0) / *baseline,
+            cause_kind: cause.map(|e| match e.kind.as_str() { "moderation" => "show".into(), _ => e.kind.clone() }),
+            cause_name: cause.and_then(|e| e.name.clone()),
+            cause_avatar: cause.and_then(|e| e.avatar.clone()),
+            seconds_after: cause.map(|e| frames[i].epoch - e.epoch),
+        });
+        i = j + 1;
+    }
+    out
+}
+
 pub fn run_analysis(mut frames: Vec<Frame>, mut events: Vec<Event>, opts: &Opts) -> Rep {
     let metrics: Vec<(String, String)> = opts.metrics.iter()
         .map(|m| (m.clone(), metric_key(m).to_string())).collect();
@@ -1066,9 +1146,10 @@ pub fn run_analysis(mut frames: Vec<Frame>, mut events: Vec<Event>, opts: &Opts)
             }
         }
     }
+    let hitches = detect_hitches(&frames, &events);
     Rep {
         frames, frame_epochs, events, namemap, users, results, rows, steady,
-        hitches: vec![],
+        hitches,
         metrics,
         stats: serde_json::json!({"n_gap": n_gap, "n_gapf": n_gapf}),
     }
@@ -1091,6 +1172,7 @@ pub struct IncrementalAnalyzer {
     slice_rep: Option<Rep>,
     pub rep: Option<Rep>,
     pub name_map: HashMap<String, String>,
+    pub hitches: HashMap<u64, Hitch>,
     pub needs_full: bool,
     pool_version: u64,
     built_version: u64,
@@ -1103,14 +1185,14 @@ impl IncrementalAnalyzer {
     pub fn new(metrics: Vec<String>) -> Self {
         IncrementalAnalyzer { metrics, watermarks: Default::default(),
             user_wm: Default::default(), pool: Default::default(),
-            slice_rep: None, rep: None, needs_full: false, name_map: Default::default(), pool_version: 0, built_version: u64::MAX }
+            slice_rep: None, rep: None, needs_full: false, name_map: Default::default(), hitches: Default::default(), pool_version: 0, built_version: u64::MAX }
     }
     pub fn watermark(&self) -> Option<f64> {
         self.watermarks.values().cloned().fold(None, |a, b| Some(a.map_or(b, |x| x.max(b))))
     }
     pub fn reset(&mut self) {
         self.watermarks.clear(); self.user_wm.clear(); self.name_map.clear();
-        self.pool.clear(); self.slice_rep = None; self.rep = None; self.built_version = u64::MAX;
+        self.pool.clear(); self.hitches.clear(); self.slice_rep = None; self.rep = None; self.built_version = u64::MAX;
     }
     pub fn feed(&mut self, frames: &[Frame], events: &[Event],
                 session_dir: Option<&std::path::Path>) -> Option<&Rep> {
@@ -1179,6 +1261,7 @@ impl IncrementalAnalyzer {
                 }
             }
         }
+        for h in &rep.hitches { self.hitches.insert((h.epoch * 1000.0).round() as u64, h.clone()); }
         self.slice_rep = Some(rep);
         self.watermarks.insert(wkey, last_epoch);
         // Only mark events as seen once their settle+window has elapsed;
@@ -1247,7 +1330,7 @@ impl IncrementalAnalyzer {
             namemap, users: results.iter().map(|(u, _)| u.clone()).collect(),
             results, rows,
             steady: self.slice_rep.as_ref().map(|r| r.steady.clone()).unwrap_or_default(),
-            hitches: self.slice_rep.as_ref().map(|r| r.hitches.clone()).unwrap_or_default(),
+            hitches: { let mut v: Vec<Hitch> = self.hitches.values().cloned().collect(); v.sort_by(|a, b| a.epoch.partial_cmp(&b.epoch).unwrap()); v },
             metrics, stats: serde_json::json!({}),
         });
     }
@@ -1258,6 +1341,7 @@ impl IncrementalAnalyzer {
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
             "metrics": self.metrics,
+            "hitches": self.hitches.values().collect::<Vec<_>>(),
             "pool": self.pool.iter().map(|(k, (user, pc))| {
                 serde_json::json!({
                     "session_dir": k.split('|').next().unwrap_or(""), "user": user,
@@ -1316,6 +1400,11 @@ impl IncrementalAnalyzer {
                 let user = item["user"].as_str().unwrap_or("").to_string();
                 let key = pool_key(item["session_dir"].as_str().unwrap_or(""), &user, hide.0, show.0);
                 self.pool.insert(key, (user, pc));
+            }
+        }
+        if let Some(arr) = data["hitches"].as_array() {
+            for h in arr.iter().filter_map(|v| serde_json::from_value::<Hitch>(v.clone()).ok()) {
+                self.hitches.insert((h.epoch * 1000.0).round() as u64, h);
             }
         }
         self.rebuild_rows();
