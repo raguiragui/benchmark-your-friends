@@ -1360,7 +1360,7 @@ impl IncrementalAnalyzer {
     }
     pub fn save(&self, path: &std::path::Path) {
         let data = serde_json::json!({
-            "version": 5,
+            "version": 6,
             "name_map": self.name_map,
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
@@ -1381,7 +1381,7 @@ impl IncrementalAnalyzer {
     pub fn load(&mut self, path: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        if data.get("version").and_then(|v| v.as_u64()) != Some(5) { return false; } // v5: self-user join filter
+        if data.get("version").and_then(|v| v.as_u64()) != Some(6) { return false; } // v5: self-user join filter
         if let Some(w) = data.get("watermarks").and_then(|v| v.as_object()) {
             self.watermarks = w.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
         }
