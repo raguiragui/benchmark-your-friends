@@ -1336,7 +1336,7 @@ impl IncrementalAnalyzer {
     }
     pub fn save(&self, path: &std::path::Path) {
         let data = serde_json::json!({
-            "version": 2,
+            "version": 3,
             "name_map": self.name_map,
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
@@ -1357,7 +1357,7 @@ impl IncrementalAnalyzer {
     pub fn load(&mut self, path: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        if data.get("version").and_then(|v| v.as_u64()) != Some(2) { return false; }
+        if data.get("version").and_then(|v| v.as_u64()) != Some(3) { return false; } // v3: hitch pool; old caches re-feed once
         if let Some(w) = data.get("watermarks").and_then(|v| v.as_object()) {
             self.watermarks = w.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
         }
