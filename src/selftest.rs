@@ -237,10 +237,10 @@ pub fn cmd_selftest(cli: Cli) -> i32 {
         let mut frames: Vec<crate::analysis::Frame> = Vec::new();
         for i in 0..1200 {
             let epoch = 1000.0 + i as f64 * 0.011;
-            let iv = if i == 900 { 40.0 } else { 11.0 };
+            let iv = if i == 900 { 50.0 } else { 11.0 };
             frames.push(crate::analysis::Frame { epoch, interval_ms: Some(iv), app_gpu_ms: Some(5.0), app_render_ms: Some(6.0), ..Default::default() });
         }
-        let mut ev = crate::parse::Event::new("moderation", 1000.0 + 898.0 * 0.011);
+        let mut ev = crate::parse::Event::new("moderation", 1000.0 + 809.0 * 0.011); // ~1 s before the spike
         ev.name = Some("Alice".into()); ev.state = Some("show".into());
         let hs = crate::analysis::detect_hitches(&frames, &[ev]);
         check(&mut failures, "one hitch detected", hs.len() == 1, &format!("got {}", hs.len()));
@@ -253,7 +253,7 @@ pub fn cmd_selftest(cli: Cli) -> i32 {
         let mut frames: Vec<crate::analysis::Frame> = Vec::new();
         for i in 0..1200 {
             let epoch = 1000.0 + i as f64 * 0.011;
-            let iv = if i == 900 || i == 940 { 40.0 } else { 11.0 };
+            let iv = if i == 900 || i == 940 { 50.0 } else { 11.0 };
             frames.push(crate::analysis::Frame { epoch, interval_ms: Some(iv), app_gpu_ms: Some(5.0), app_render_ms: Some(6.0), ..Default::default() });
         }
         let mut evs = Vec::new();

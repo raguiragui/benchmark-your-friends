@@ -1,0 +1,59 @@
+{
+  "content": "The evidence here does not document VRChat’s internal avatar-load ordering or its exact main-thread/worker-thread split. What it does support is the generic Unity path an avatar AssetBundle goes through, plus the stages Unity identifies as main-thread blockers or first-use GPU stalls. The practical summary: synchronous bundle/asset loading blocks the main thread; instantiation leaves a main-thread integration/`Awake` tail; and the first rendered frame can still hitch because the graphics driver creates GPU shader variants and texture/mip residency is established then [1][2][6].\n\n## Load path and thread boundaries\n\n1. **Bundle open and asset request.** Unity’s synchronous `AssetBundle.LoadFromFile` path runs on the main thread, so nothing else runs until it finishes; anything large enough becomes a visible hitch. `AssetBundle.LoadFromFileAsync` followed by `LoadAssetAsync` avoids blocking the main thread [1]. The evidence notes that most VRChat avatar appearance depends on custom Built-in Render Pipeline shaders such as lilToon and Poiyomi, and that AssetBundle is the way to carry those shaders faithfully with the avatar [5]. The `.vrca` download/cache-decompress step before bundle load is not covered by these sources.\n\n2. **Asset deserialization and CPU-side preparation.** `LoadAssetAsync` is the documented asynchronous asset request; Unity treats asynchronous loading as removing the blocking bundle/asset load, but warns that instantiation can still hitch [1]. The findings do **not** break out mesh decode, texture decode such as Crunch, or their thread placement, so those cannot be assigned to main thread versus worker thread from this evidence. Texture cost does reappear later as VRAM residency: when VRAM is close to its limit, textures may be swapped into system RAM and cause stutter [6].\n\n3. **Instantiation.** After the asset is loaded, the avatar hierarchy is instantiated. Unity notes that asynchronous bundle loading does not eliminate instantiation hitches; Unity 6’s `Object.InstantiateAsync` moves most of the work off the main thread and leaves only final integration and `Awake` calls on it [1]. VRChat’s live build is Unity 2022, with 2022.3.22f1 as the supported creator version [9][10], so that Unity 6 async-instantiation guidance maps to VRChat’s Unity 6 migration path, not something an avatar creator can adopt on live by upgrading Unity. The evidence does not say whether VRChat’s own avatar pipeline uses an equivalent off-thread instantiation internally.\n\n4. **Texture/VRAM residency and mip streaming.** The sources do not document a distinct mesh-upload stage or its thread. For textures, the observable cost is memory residency: VRAM pressure can force texture swapping and stutter [6]. Mip streaming keeps high mips on disk until needed, reducing resident VRAM, but a Unity mip-streaming report notes that bundle unload can freeze the main thread while streaming is still serving those bundles [8]. Streaming is therefore a memory mitigation with a possible main-thread tradeoff, not a pure win.\n\n5. **Shader variant creation.** Unity ships compiled shaders and lets the graphics driver create a GPU-specific shader variant the first time it is needed; that first creation can cause a visible stall. Unity then caches the variant to avoid a second stall, and removes it from CPU and GPU memory when no objects reference it [2]. This is the driver-side shader-variant creation usually described in user reports as shader compilation causing stutter [6][7]. Prewarming asks the driver to create those variants before they are first needed [2].\n\n## Why the first frame after an avatar appears hitches\n\nThe first frame is where several deferred costs can coincide: the driver may create shader variants for materials that were not previously rendered; textures and mips may become resident or be fetched under VRAM pressure; and the main thread may still be finishing instantiation integration and `Awake` [1][2][6][8]. It is therefore not well modeled as one “decompress the avatar” step. The evidence supports a mixed cost, with driver-side shader-variant creation and memory residency as the clearest documented first-use stalls. Crowded instances multiply these per-avatar costs [7]. The exact split for a VRChat avatar is not documented in these findings.\n\n## Mitigations and VRChat constraints\n\n- **Use asynchronous load APIs.** `LoadFromFileAsync` plus `LoadAssetAsync`, coroutines or `Awaitable`, and loading-priority adjustments or Addressables are Unity’s documented ways to avoid main-thread bundle-load hitches [1].\n- **Use async instantiation where available.** Unity 6 documents `Object.InstantiateAsync` as moving most instantiation work off the main thread, leaving final integration and `Awake` on it [1]. On VRChat’s live Unity 2022 build, this is a migration-target mitigation rather than a live creator-side fix [9][10].\n- **Prewarm shader variants.** `ShaderVariantCollection.WarmUp` and the Preloaded Shaders section in Graphics Settings load and prewarm variants at startup or level load [2][3][4]. For DirectX 12, Metal or Vulkan, a prewarmed GPU representation can be inaccurate unless the driver knows the exact vertex layout and render state; rendering Materials off-screen is the documented way to create accurate variants and avoid a later stall [3].\n- **Watch VRAM and shader caches.** VRAM pressure and shader-cache rebuilds after driver updates or first encounters with new avatars are documented stutter sources [6][7]. Mip streaming can reduce VRAM residency but introduces the unload/streaming main-thread risk noted above [8].\n- **VRChat-specific limits.** VRChat is testing Unity 6 while live is Unity 2022, and its developer update warns creators not to upgrade their Unity version for content creation; avatar or world differences under Unity 6 versus live are treated as bugs [9]. The supported creator version is 2022.3.22f1 [10]. Because avatar appearance is carried by custom BiRP shaders in the bundle [5], shader warmup has to account for those avatar shader variants, but the findings do not document whether VRChat prewarms per-avatar variants. Avatar performance rank can cause other users to see a fallback [10], which changes what content is displayed, but the sources do not document how fallback selection changes the bundle-load or decode path.\n\n## Evidence gaps\n\nThe findings do not document VRChat’s internal avatar pipeline order, which steps run off the main thread, or the `.vrca` download/cache-decompress path. They also give no measured runtime cost for Crunch texture decode or mesh-compression decode on the main thread, and no avatar bundle-size versus load-time numbers. Those parts are inferred only at the level of generic Unity behavior.\n\n## Sources\n\n[1] https://support.unity.com/hc/en-us/articles/207349003-How-can-I-load-assets-asynchronously-from-AssetBundles-stored-in-disk  \n[2] https://docs.unity.cn/Manual/shader-loading.html  \n[3] https://docs.unity3d.com/2022.1/Documentation/Manual/shader-loading.html  \n[4] https://docs.unity.com/en-us/engine/6000.6/script-reference/unityengine/shadervariantcollection  \n[5] https://zenn.dev/coffin299/articles/64f79b844bb659?locale=en  \n[6] https://pixelzona.net/blog/2026/09/10/vrchat-fps-optimization-settings-performance  \n[7] https://usekudu.com/guides/gaming/fix-vrchat-stutter-and-fps-drops-on-pc  \n[8] https://github.com/mattpsvreis/spt-forcemipstreaming  \n[9] https://ask.vrchat.com/t/developer-update-25-june-2026/48618  \n[10] https://www.tripo3d.ai/de/blog/vrchat-rig-requirements",
+  "sources": [
+    {
+      "url": "https://zenn.dev/coffin299/articles/64f79b844bb659?locale=en",
+      "title": "Inside VRCast: Running VRChat Avatars Outside of Unity",
+      "favicon": "https://static.zenn.studio/images/logo-transparent.png"
+    },
+    {
+      "url": "https://support.unity.com/hc/en-us/articles/207349003-How-can-I-load-assets-asynchronously-from-AssetBundles-stored-in-disk",
+      "title": "How can I load assets asynchronously from AssetBundles stored in disk? – Unity Support Help Center",
+      "favicon": "https://support.unity.com/hc/theming_assets/01KK9GKW4S0W5NFJ88CS1VVWRE"
+    },
+    {
+      "url": "https://pixelzona.net/blog/2026/09/10/vrchat-fps-optimization-settings-performance",
+      "title": "VRChat FPS Optimization: Settings and Performance Guide - PIXELZONA.NET",
+      "favicon": "https://pixelzona.net/wp-content/uploads/sites/4/2026/07/cropped-Frame-2-1-180x180.png"
+    },
+    {
+      "url": "https://usekudu.com/guides/gaming/fix-vrchat-stutter-and-fps-drops-on-pc",
+      "title": "How to Fix VRChat Stuttering and FPS Drops on PC — Kudu",
+      "favicon": "https://usekudu.com/favicon.ico"
+    },
+    {
+      "url": "https://docs.unity.com/en-us/engine/6000.6/script-reference/unityengine/shadervariantcollection",
+      "title": "ShaderVariantCollection • UnityEngine • 6000.6 • Unity Editor",
+      "favicon": "https://docs.unity.com/favicon.ico?408b5fa9c2d65e78"
+    },
+    {
+      "url": "https://docs.unity.cn/Manual/shader-loading.html",
+      "title": "Unity - Manual: How Unity loads and uses shaders",
+      "favicon": "https://unity.com/themes/contrib/unity_base/images/favicons/favicon.ico"
+    },
+    {
+      "url": "https://docs.unity3d.com/2022.1/Documentation/Manual/shader-loading.html",
+      "title": "Unity - Manual: Shader loading",
+      "favicon": "https://docs.unity3d.com/2018.2/Documentation/StaticFiles/images/favicons/favicon.ico"
+    },
+    {
+      "url": "https://github.com/mattpsvreis/spt-forcemipstreaming",
+      "title": "GitHub - mattpsvreis/spt-forcemipstreaming · GitHub",
+      "favicon": "https://github.githubassets.com/favicons/favicon.png"
+    },
+    {
+      "url": "https://ask.vrchat.com/t/developer-update-25-june-2026/48618",
+      "title": "Developer Update - 25 June 2026 - Dev Updates - VRChat Ask Forum",
+      "favicon": "https://global.discourse-cdn.com/vrchat/optimized/2X/d/ddfe37dc3fb890cb7c5ad53d006ec5087755601c_2_32x32.png"
+    },
+    {
+      "url": "https://www.tripo3d.ai/de/blog/vrchat-rig-requirements",
+      "title": "VRChat Rig-Anforderungen: Checkliste fuer die Veroeffentlichung 2026",
+      "favicon": "https://www.tripo3d.ai/favicon.ico"
+    }
+  ],
+  "status": "completed",
+  "created_at": "2027-01-02T15:34:04.776830+00:00",
+  "response_time": 37.28,
+  "request_id": "cca93eac-b882-4030-b6b1-04a46c6b230b"
+}

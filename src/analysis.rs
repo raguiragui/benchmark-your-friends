@@ -942,16 +942,18 @@ pub struct Hitch {
     pub cause_avatar: Option<String>,
     #[serde(default)]
     pub seconds_after: Option<f64>, // hitch epoch - cause epoch
+    #[serde(default)]
+    pub tier: u8, // 1 = 0.5-3 s (instantiation/Awake), 2 = 3-10 s GPU/CPU-backed first-render
 }
 
 /// Experimental: frametime hitches from existing frame data only.
-/// A hitch is a frame with interval >= 25 ms and >= 3x the local
+/// A hitch is a frame with interval >= 33 ms and >= 4x the local
 /// baseline (median interval over the preceding 5 s, excluding the
 /// last 0.5 s). Consecutive hitch frames within 0.5 s merge into one.
 /// Attribution: the nearest preceding load event (show / join /
-/// switch) within a 10 s load window. Texture decompression and
-/// shader compile usually land a few seconds after the event, so
-/// this is deliberately loose -- a weak, passive signal.
+/// switch) 0.5-3 s before the hitch. A tight window is preferred
+/// over more data: texture decompression and shader compile land
+/// shortly after the event, and a wider window mostly adds noise.
 pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
     if frames.is_empty() { return vec![]; }
     let epochs: Vec<f64> = frames.iter().map(|f| f.epoch).collect();
@@ -964,7 +966,7 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
             // Most GetFrameTimings slots have near-zero intervals; the
             // frame cadence lives in the >= 1 ms ones.
             let vals: Vec<f64> = frames[i..j].iter().filter_map(|f| f.interval_ms).filter(|&v| v >= 1.0).collect();
-            if !vals.is_empty() { grid.push((t, med(&vals))); }
+            if vals.len() >= 25 { grid.push((t, med(&vals))); }
         }
         t += 1.0;
     }
@@ -1011,7 +1013,7 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
         let gi = grid.partition_point(|(gt, _)| *gt <= frames[i].epoch);
         let Some((_, baseline)) = gi.checked_sub(1).and_then(|k| grid.get(k)) else { i += 1; continue; };
         // > 1 s is a pause (SteamVR idle / log gap), not a hitch.
-        if *baseline <= 0.0 || iv < 25.0 || iv > 1000.0 || iv < 3.0 * *baseline { i += 1; continue; }
+        if *baseline <= 0.0 || iv < 33.0 || iv > 1000.0 || iv < 4.0 * *baseline { i += 1; continue; }
         // Merge consecutive hitch frames within 0.5 s into one hitch.
         let mut peak = frames[i].clone();
         let mut j = i;
@@ -1021,7 +1023,30 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
                 if iv2 > peak.interval_ms.unwrap_or(0.0) { peak = frames[j].clone(); }
             }
         }
-        let cause = loads.iter().rev().find(|e| frames[i].epoch - e.epoch <= 10.0 && e.epoch <= frames[i].epoch + 0.5);
+        // Tight attribution: 0.5-3 s after the load event. The lower
+        // bound keeps the event's own frame from claiming the hitch;
+        // the upper bound keeps unrelated later loads from stealing it.
+        // Two-tier attribution (Unity load pipeline: bundle deserialise
+        // is async, then a main-thread instantiation tail, then first
+        // render where the driver creates shader variants / textures
+        // become VRAM resident). Tier 1 (0.5-3 s): instantiation. Tier
+        // 2 (3-10 s): first-render costs, only when the peak frame
+        // actually shows GPU/CPU work (not just a frame gap).
+        let cause = loads.iter().rev().find(|e| {
+            let dt = frames[i].epoch - e.epoch;
+            if (0.5..=3.0).contains(&dt) {
+                // Isolated cause: no other load in the 3 s before it,
+                // otherwise several loads compete for the same hitch.
+                !loads.iter().any(|o| o.epoch < e.epoch && o.epoch >= e.epoch - 3.0)
+            } else if (3.0..=10.0).contains(&dt) {
+                peak.app_gpu_ms.unwrap_or(0.0) >= 10.0 || peak.app_render_ms.unwrap_or(0.0) >= 10.0
+            } else { false }
+        });
+        let tier: u8 = match cause.map(|e| frames[i].epoch - e.epoch) {
+            Some(dt) if dt <= 3.0 => 1,
+            Some(_) => 2,
+            None => 0,
+        };
         out.push(Hitch {
             epoch: frames[i].epoch,
             peak_interval_ms: peak.interval_ms.unwrap_or(0.0),
@@ -1032,6 +1057,7 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
             cause_name: cause.and_then(|e| e.name.clone()),
             cause_avatar: cause.and_then(|e| e.avatar.clone()),
             seconds_after: cause.map(|e| frames[i].epoch - e.epoch),
+            tier,
         });
         i = j + 1;
     }
@@ -1368,7 +1394,7 @@ impl IncrementalAnalyzer {
     }
     pub fn save(&self, path: &std::path::Path) {
         let data = serde_json::json!({
-            "version": 7,
+            "version": 10,
             "name_map": self.name_map,
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
@@ -1389,7 +1415,7 @@ impl IncrementalAnalyzer {
     pub fn load(&mut self, path: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        if data.get("version").and_then(|v| v.as_u64()) != Some(7) { return false; } // v5: self-user join filter
+        if data.get("version").and_then(|v| v.as_u64()) != Some(10) { return false; } // v5: self-user join filter
         if let Some(w) = data.get("watermarks").and_then(|v| v.as_object()) {
             self.watermarks = w.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
         }
