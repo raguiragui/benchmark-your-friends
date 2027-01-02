@@ -968,9 +968,28 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
         }
         t += 1.0;
     }
+    // The running user joins on every world enter; other players
+    // re-join only sometimes. Identify them from the join batches:
+    // the name present in (nearly) every Enter's batch is the local
+    // player, whose own joins are not an avatar load on anyone else.
+    let self_name: Option<String> = {
+        let enters: Vec<&Event> = events.iter().filter(|e| e.kind == "world" && e.detail.as_deref() == Some("Enter")).collect();
+        if enters.len() >= 2 {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for en in &enters {
+                let mut seen = std::collections::HashSet::new();
+                for e in events.iter().filter(|e| e.kind == "joined" && e.epoch >= en.epoch && e.epoch <= en.epoch + 10.0) {
+                    if let Some(n) = &e.name { if seen.insert(n.clone()) { *counts.entry(n.clone()).or_default() += 1; } }
+                }
+            }
+            counts.into_iter().max_by_key(|(_, c)| *c)
+                .filter(|(_, c)| *c as f64 >= 0.9 * enters.len() as f64)
+                .map(|(n, _)| n)
+        } else { None }
+    };
     let mut loads: Vec<&Event> = events.iter().filter(|e| match e.kind.as_str() {
         "switch" => true,
-        "joined" => true,
+        "joined" => self_name.as_deref() != Some(e.name.as_deref().unwrap_or("")),
         "moderation" => e.state.as_deref() == Some("show"),
         _ => false,
     }).collect();
@@ -1339,7 +1358,7 @@ impl IncrementalAnalyzer {
     }
     pub fn save(&self, path: &std::path::Path) {
         let data = serde_json::json!({
-            "version": 4,
+            "version": 5,
             "name_map": self.name_map,
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
@@ -1360,7 +1379,7 @@ impl IncrementalAnalyzer {
     pub fn load(&mut self, path: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        if data.get("version").and_then(|v| v.as_u64()) != Some(4) { return false; } // v3: hitch pool; old caches re-feed once
+        if data.get("version").and_then(|v| v.as_u64()) != Some(5) { return false; } // v5: self-user join filter
         if let Some(w) = data.get("watermarks").and_then(|v| v.as_object()) {
             self.watermarks = w.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
         }

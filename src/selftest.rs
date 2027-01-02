@@ -247,6 +247,26 @@ pub fn cmd_selftest(cli: Cli) -> i32 {
         check(&mut failures, "hitch attributed to show", hs.first().map(|h| h.cause_name.as_deref()) == Some(Some("Alice")), "");
     }
 
+    // self-join filter: Phossu joins on every world Enter, so their
+    // joins should not attribute hitches (a second user does).
+    {
+        let mut frames: Vec<crate::analysis::Frame> = Vec::new();
+        for i in 0..1200 {
+            let epoch = 1000.0 + i as f64 * 0.011;
+            let iv = if i == 900 || i == 940 { 40.0 } else { 11.0 };
+            frames.push(crate::analysis::Frame { epoch, interval_ms: Some(iv), app_gpu_ms: Some(5.0), app_render_ms: Some(6.0), ..Default::default() });
+        }
+        let mut evs = Vec::new();
+        for &t in &[100.0f64, 200.0, 300.0] {
+            let mut w = crate::parse::Event::new("world", 1000.0 + t); w.detail = Some("Enter".into()); evs.push(w);
+            let mut j = crate::parse::Event::new("joined", 1000.0 + t); j.name = Some("Phossu".into()); evs.push(j);
+        }
+        let mut j2 = crate::parse::Event::new("joined", 1000.0 + 940.0 * 0.011 - 1.0); j2.name = Some("Alice".into()); evs.push(j2);
+        let hs = crate::analysis::detect_hitches(&frames, &evs);
+        check(&mut failures, "self join not attributed", hs.iter().all(|h| h.cause_name.as_deref() != Some("Phossu")), &format!("{:?}", hs.iter().map(|h| h.cause_name.clone()).collect::<Vec<_>>()));
+        check(&mut failures, "other join attributed", hs.iter().any(|h| h.cause_name.as_deref() == Some("Alice")), "");
+    }
+
     if !keep { let _ = std::fs::remove_dir_all(&tmp); }
     if failures.is_empty() { println!("\nSELFTEST: ALL PASS"); 0 } else {
         println!("\nSELFTEST: {} FAILURE(S): {:?}", failures.len(), failures); 1

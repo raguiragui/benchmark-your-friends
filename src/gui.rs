@@ -1374,26 +1374,29 @@ impl App {
         });
         ui.add_space(6.0);
         // Per-cause aggregation: kind + name.
+        // Group by "Username - Avatar Name"; unattributed hitches are
+        // not a cause, so they are not a row (the summary shows the count).
         let mut by_cause: std::collections::HashMap<(String, String), Vec<&crate::analysis::Hitch>> = std::collections::HashMap::new();
         for h in &rep.hitches {
-            let key = (h.cause_kind.clone().unwrap_or_else(|| "none".into()),
-                       h.cause_name.clone().unwrap_or_else(|| "(no nearby load event)".into()));
-            by_cause.entry(key).or_default().push(h);
+            let (Some(kind), Some(name)) = (&h.cause_kind, &h.cause_name) else { continue };
+            if name == "/" || name == "?" { continue; }
+            let display = match &h.cause_avatar { Some(a) => format!("{name} - {a}"), None => name.clone() };
+            by_cause.entry((kind.clone(), display)).or_default().push(h);
         }
         let mut groups: Vec<((String, String), Vec<&crate::analysis::Hitch>)> = by_cause.into_iter().collect();
-        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        groups.sort_by(|a, b| a.0.1.cmp(&b.0.1).then_with(|| a.0.0.cmp(&b.0.0)));
         ui.label(egui::RichText::new(self.tr("By cause", "原因別")).strong());
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             egui::Grid::new("hitches_by_cause").striped(true).show(ui, |ui| {
-                for h in [self.tr("cause", "原因"), self.tr("kind", "種類"), self.tr("hitches", "ヒッチ"), self.tr("worst ms", "最大 ms"), self.tr("median ms", "中央値 ms")] {
+                for h in [self.tr("Username - Avatar", "ユーザー名 - アバター"), self.tr("kind", "種類"), self.tr("hitches", "ヒッチ"), self.tr("worst ms", "最大 ms"), self.tr("median ms", "中央値 ms")] {
                     ui.label(egui::RichText::new(h).strong().color(Color32::from_gray(170)));
                 }
                 ui.end_row();
-                for ((kind, name), hs) in &groups {
+                for ((kind, display), hs) in &groups {
                     let mut peaks: Vec<f64> = hs.iter().map(|h| h.peak_interval_ms).collect();
                     peaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
                     let med = if peaks.is_empty() { 0.0 } else { peaks[peaks.len() / 2] };
-                    ui.label(name);
+                    ui.label(display);
                     ui.label(kind);
                     ui.label(hs.len().to_string());
                     ui.label(format!("{:.1}", peaks.last().copied().unwrap_or(0.0)));
@@ -1410,7 +1413,7 @@ impl App {
             for h in worst.iter().take(50) {
                 let cause = match (&h.cause_kind, &h.cause_name, &h.seconds_after) {
                     (Some(k), Some(n), Some(dt)) => format!("{k} {n} (+{dt:.1}s)"),
-                    _ => "no nearby load event".into(),
+                    _ => "—".into(),
                 };
                 ui.label(format!("{}  {:.1} ms ({}x of {:.1} ms baseline, GPU {:.1} ms, CPU {:.1} ms) — {}",
                     hhmmss(h.epoch), h.peak_interval_ms, h.ratio, h.baseline_ms, h.peak_gpu_ms, h.peak_cpu_ms, cause));
@@ -1469,7 +1472,7 @@ impl App {
                 for h in worst.iter().take(20) {
                     let cause = match (&h.cause_kind, &h.cause_name, &h.seconds_after) {
                         (Some(k), Some(n), Some(dt)) => format!("{k} {n} (+{dt:.1}s)"),
-                        _ => "no nearby load event".into(),
+                        _ => "—".into(),
                     };
                     ui.label(format!("{:.1} ms ({}x baseline, GPU {:.1} ms) — {}", h.peak_interval_ms, h.ratio, h.peak_gpu_ms, cause));
                 }
