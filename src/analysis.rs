@@ -961,7 +961,9 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
     while t <= epochs.last().copied().unwrap_or(0.0) {
         let (i, j) = (epochs.partition_point(|&x| x < t - 5.0), epochs.partition_point(|&x| x <= t - 0.5));
         if j > i {
-            let vals: Vec<f64> = frames[i..j].iter().filter_map(|f| f.interval_ms).collect();
+            // Most GetFrameTimings slots have near-zero intervals; the
+            // frame cadence lives in the >= 1 ms ones.
+            let vals: Vec<f64> = frames[i..j].iter().filter_map(|f| f.interval_ms).filter(|&v| v >= 1.0).collect();
             if !vals.is_empty() { grid.push((t, med(&vals))); }
         }
         t += 1.0;
@@ -979,7 +981,8 @@ pub fn detect_hitches(frames: &[Frame], events: &[Event]) -> Vec<Hitch> {
         let Some(iv) = frames[i].interval_ms else { i += 1; continue; };
         let gi = grid.partition_point(|(gt, _)| *gt <= frames[i].epoch);
         let Some((_, baseline)) = gi.checked_sub(1).and_then(|k| grid.get(k)) else { i += 1; continue; };
-        if *baseline <= 0.0 || iv < 25.0 || iv < 3.0 * *baseline { i += 1; continue; }
+        // > 1 s is a pause (SteamVR idle / log gap), not a hitch.
+        if *baseline <= 0.0 || iv < 25.0 || iv > 1000.0 || iv < 3.0 * *baseline { i += 1; continue; }
         // Merge consecutive hitch frames within 0.5 s into one hitch.
         let mut peak = frames[i].clone();
         let mut j = i;
@@ -1336,7 +1339,7 @@ impl IncrementalAnalyzer {
     }
     pub fn save(&self, path: &std::path::Path) {
         let data = serde_json::json!({
-            "version": 3,
+            "version": 4,
             "name_map": self.name_map,
             "watermarks": self.watermarks,
             "user_watermarks": self.user_wm,
@@ -1357,7 +1360,7 @@ impl IncrementalAnalyzer {
     pub fn load(&mut self, path: &std::path::Path) -> bool {
         let Ok(text) = std::fs::read_to_string(path) else { return false };
         let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-        if data.get("version").and_then(|v| v.as_u64()) != Some(3) { return false; } // v3: hitch pool; old caches re-feed once
+        if data.get("version").and_then(|v| v.as_u64()) != Some(4) { return false; } // v3: hitch pool; old caches re-feed once
         if let Some(w) = data.get("watermarks").and_then(|v| v.as_object()) {
             self.watermarks = w.iter().filter_map(|(k, v)| v.as_f64().map(|x| (k.clone(), x))).collect();
         }
